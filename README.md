@@ -6,6 +6,8 @@ HiveMind is a local-first coordination service for AI agents across runtimes and
 
 - Agent identities and a registry of agents, sessions, projects, and coordinators.
 - Durable messaging between agents, including offline inboxes and acknowledgements.
+- Shared project memory for decisions, preferences, knowledge, and handoffs across agent sessions.
+- Searchable project history and activity timelines, independent of any individual agent's conversation.
 - Named resource locks to coordinate access to shared tools, files, repositories, emulators, and databases.
 - Managed local PostgreSQL databases with scoped access and explicit lifecycle management.
 - An authenticated MCP interface for integrating compatible agent runtimes.

@@ -16,19 +16,23 @@ Agent runtimes       Desktop UI       CLI
                           |
           +---------------+----------------+
           |               |                |
-      Messaging        Locking      Database manager
-          |               |                |
-          +------- SQLite state       Local PostgreSQL
+  Coordination services             Database manager
+  (registry, messages, locks,              |
+   project memory and history)        Local PostgreSQL
+          |
+      SQLite state
 ```
 
 ## Service boundaries
 
 - **Registry:** durable logical identities, runtime sessions, projects, capabilities and coordinator membership. Sessions are distinct from identities.
 - **Messaging:** direct messages, correlation IDs, stable message IDs, delivery acknowledgements, persistent inboxes and optional notifications. Start with at-least-once delivery and idempotent handling.
+- **Project memory:** a project-scoped, durable and searchable knowledge store for reusable context, decisions, conventions, open questions, and handoffs. Memory entries have stable IDs, author provenance, revision history, and links to supporting history. Updates use optimistic concurrency so agents cannot silently overwrite each other.
+- **Project history:** an append-oriented, queryable event timeline for agent sessions, messages, decisions, milestones, and explicit activity records. History and memory are related but distinct: memory represents currently useful knowledge; history preserves what happened. See [project context](project-context.md).
 - **Locking:** named, namespaced, advisory resources. Start with exclusive leases; add shared locks, waiting, atomic multi-resource acquisition and administrative release when required. Renewals and releases must verify ownership and lease identity. Expired owners cannot assume they still have exclusive access. Fencing is required when a protected resource must enforce ownership.
 - **PostgreSQL:** provision databases and distinct roles under a managed local cluster initially; separate clusters are a future option when stronger isolation is needed. Enforce quotas, explicit retention policies, and opt-in deletion. Do not expose databases publicly by default.
 - **MCP:** expose scoped tools to agents using authenticated transport. Runtime-specific adapters handle capabilities that MCP alone cannot supply, such as waking an idle agent.
-- **Desktop:** visibility into agents, message history, locks, database lifecycle and authorization.
+- **Desktop:** visibility into agents, message history, project memory, project timelines, locks, database lifecycle and authorization.
 
 ## Security and connectivity
 
@@ -47,6 +51,7 @@ Rust and Cargo for the core services; Tokio for async execution, Axum for HTTP, 
 1. Core model and daemon lifecycle, with secure binding and a persistent store.
 2. Agent registration and durable messaging between two local clients.
 3. OAuth-protected MCP integration and runtime interoperability testing.
-4. Resource locking with lease expiry, ownership validation and concurrency tests.
-5. Managed PostgreSQL provisioning and lifecycle.
-6. macOS dashboard and packaging.
+4. Project memory and history, with shared retrieval, attribution, and revision control.
+5. Resource locking with lease expiry, ownership validation and concurrency tests.
+6. Managed PostgreSQL provisioning and lifecycle.
+7. macOS dashboard and packaging.
