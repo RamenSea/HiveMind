@@ -181,10 +181,13 @@ def proof(binary, root):
 
     def daemon_ready():
         with socket.socket(socket.AF_UNIX) as client:
-            client.connect(str(root / "daemon.sock"))
+            try:
+                client.connect(str(root / "daemon.sock"))
+            except FileNotFoundError:
+                return False
             return True
 
-    with running([binary, "serve"], env, lambda: (root / "daemon.sock").is_socket()) as daemon:
+    with running([binary, "serve"], env, daemon_ready) as daemon:
         @contextmanager
         def restart(during_outage):
             daemon.terminate()
