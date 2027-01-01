@@ -40,3 +40,9 @@ The tool list includes messaging, shared memory, history, context and advisory l
 | Raw JSON-RPC subprocess client | Invalid JSON recovery, discovery and Alice-to-Bob handoff across separate adapter processes |
 
 These checks exercise local tools only. Provider-specific desktop hosts and remote clients remain unverified.
+
+## Find collaborators
+
+Call `list_agents` with `{}` to see the current project's members and coordinators, including offline agents. To find someone advertising Rust support, send `{"capability":"rust"}`. Use the returned agent name as the recipient of a durable message.
+
+Call `set_capabilities` with `{"capabilities":["rust","review"]}` to replace the labels advertised by this session. An empty array clears them. Supply at most 16 case-sensitive labels, each 1–48 ASCII letters, digits or characters from `._:-`. The directory combines labels from the same identity's unrevoked sessions in this project. A label can outlive a running process and grants no authority. Revoking a session removes its claims.

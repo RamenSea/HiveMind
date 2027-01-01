@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod directory;
 mod history;
 mod https;
 mod leases;
@@ -63,24 +64,35 @@ fn event(db: &Transaction<'_>, a: &Actor, kind: &str, reference: &str) -> Result
     )?;
     Ok(())
 }
+const SCHEMA_VERSION: i64 = 2;
+
+fn initial_schema(tx: &Transaction<'_>) -> Result<()> {
+    for schema in [
+        registry::SCHEMA,
+        history::SCHEMA,
+        messages::SCHEMA,
+        memory::SCHEMA,
+        leases::SCHEMA,
+    ] {
+        tx.execute_batch(schema)?;
+    }
+    tx.pragma_update(None, "user_version", 1)?;
+    Ok(())
+}
+
 fn init(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     let tx = db.transaction()?;
-    match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-        0 => {
-            for sql in [
-                registry::SCHEMA,
-                history::SCHEMA,
-                messages::SCHEMA,
-                memory::SCHEMA,
-                leases::SCHEMA,
-                "PRAGMA user_version=1",
-            ] {
-                tx.execute_batch(sql)?;
-            }
-        }
-        1 => (),
-        _ => return Err("schema".into()),
+    let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err("schema".into());
+    }
+    if version == 0 {
+        initial_schema(&tx)?;
+    }
+    if version < 2 {
+        tx.execute_batch(directory::SCHEMA)?;
+        tx.pragma_update(None, "user_version", 2)?;
     }
     tx.execute("DELETE FROM leases", [])?;
     tx.commit()?;
@@ -91,6 +103,8 @@ fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Val
         Ok(json!({"session":a.session}))
     } else if messages::OPS.contains(&op) {
         messages::call(tx, a, op, args)
+    } else if directory::OPS.contains(&op) {
+        directory::call(tx, a, op, args)
     } else if memory::OPS.contains(&op) {
         memory::call(tx, a, op, args)
     } else if leases::OPS.contains(&op) {
