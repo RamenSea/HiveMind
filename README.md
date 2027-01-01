@@ -24,3 +24,5 @@ cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+Run all three checks with `./scripts/check` from the workspace root. Install the rustfmt and Clippy components first.
