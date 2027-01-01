@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 hivemind-core = { path = "../core" }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"

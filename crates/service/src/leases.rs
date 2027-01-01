@@ -101,7 +101,7 @@ fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
         None => "",
         Some(_) => field(args, "after", 36)?,
     };
-    const PAGE: usize = 32;
+    const PAGE: u16 = 32;
     let mut stmt = db.prepare(
         "SELECT l.id, l.namespace, l.name, s.agent, l.deadline
          FROM leases l JOIN sessions s ON l.session=s.id AND l.project=s.project
@@ -111,8 +111,8 @@ fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     let mut leases: Vec<Value> = Vec::new();
     let mut next = Value::Null;
     while let Some(row) = rows.next()? {
-        if leases.len() == PAGE {
-            next = leases[PAGE - 1]["lease_id"].clone();
+        if leases.len() == usize::from(PAGE) {
+            next = leases[usize::from(PAGE) - 1]["lease_id"].clone();
             break;
         }
         leases.push(json!({
