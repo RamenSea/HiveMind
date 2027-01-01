@@ -2,7 +2,7 @@ use crate::{transport, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 
-const VERSION: &str = "2025-11-25";
+pub const VERSION: &str = "2025-11-25";
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -197,7 +197,7 @@ const TOOLS: &[Tool] = &[
 ];
 
 #[derive(PartialEq)]
-enum Phase {
+pub enum Phase {
     Start,
     Negotiated,
     Ready,
@@ -207,7 +207,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn reply(token: &str, phase: &mut Phase, line: &[u8]) -> Option<Value> {
+pub fn reply(token: &str, phase: &mut Phase, line: &[u8]) -> Option<Value> {
     let Ok(request) = serde_json::from_slice::<Value>(line) else {
         return Some(error(&Value::Null, -32700, "Parse error"));
     };

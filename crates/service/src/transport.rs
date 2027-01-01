@@ -24,7 +24,7 @@ fn home() -> Result<PathBuf> {
     }
     Ok(dir)
 }
-fn private(path: &Path, dir: bool) -> Result<()> {
+pub fn private(path: &Path, dir: bool) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     if m.uid() != rustix::process::geteuid().as_raw()
         || m.mode() & 0o077 != 0
@@ -43,7 +43,7 @@ fn read_key(path: &Path, prefix: &str) -> Result<String> {
     }
     Ok(token)
 }
-fn create(path: &Path) -> Result<File> {
+pub fn create(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -246,6 +246,9 @@ pub fn run() -> Result<()> {
             "session-",
         )?
     };
+    if cmd == "https" {
+        return https::run(token, argv.collect());
+    }
     if cmd == "mcp" {
         return mcp::run(&token);
     }

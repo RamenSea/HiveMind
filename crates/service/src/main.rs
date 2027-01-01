@@ -4,10 +4,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 mod history;
+mod https;
 mod leases;
 mod mcp;
 mod memory;
 mod messages;
+mod oauth;
 mod recovery;
 mod registry;
 #[cfg(test)]
@@ -85,7 +87,9 @@ fn init(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Value> {
-    if messages::OPS.contains(&op) {
+    if op == "session_status" {
+        Ok(json!({"session":a.session}))
+    } else if messages::OPS.contains(&op) {
         messages::call(tx, a, op, args)
     } else if memory::OPS.contains(&op) {
         memory::call(tx, a, op, args)
