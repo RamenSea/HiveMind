@@ -109,6 +109,15 @@ pub fn request(token: &str, op: &str, args: Value) -> Result<Value> {
         .map(Value::take)
         .ok_or("invalid".into())
 }
+pub fn elapsed() -> Duration {
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Monotonic;
+    let t = rustix::time::clock_gettime(clock);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
     let token = field(req, "token", 128)?;
     let op = field(req, "op", 64)?;
@@ -121,12 +130,7 @@ fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "clock")?
         .as_millis() as i64;
-    #[cfg(target_os = "linux")]
-    let clock = rustix::time::ClockId::Boottime;
-    #[cfg(not(target_os = "linux"))]
-    let clock = rustix::time::ClockId::Monotonic;
-    let t = rustix::time::clock_gettime(clock);
-    let tick = t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    let tick = elapsed().as_millis() as i64;
     let result = if digest(token) == owner {
         registry::admin(&tx, op, args, now, tick)?
     } else {

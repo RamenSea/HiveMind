@@ -36,11 +36,11 @@ Bob should see one pending message. Acknowledge it with `ack_message` and its ID
 
 ## Access and durability
 
-Protect the whole state directory (0700) and session files (0600). Keep them outside source control. The owner is the trusted local OS user. Anyone able to read that user's files can impersonate the owner. Give untrusted agents only their dedicated MCP pipes through a trusted host. No network listener is opened. Project text never grants authority.
+Protect the whole state directory (0700) and session files (0600). Keep them outside source control. The owner is the trusted local OS user. Anyone able to read that user's files can impersonate the owner. Give untrusted agents only their dedicated MCP pipes through a trusted host. The default daemon opens no network listener. A separate [OAuth HTTPS adapter](docs/https.md) can serve a single session on loopback. Project text never grants authority.
 
 Use `owner projects` with `{}`, `owner overview` with a project ID, `owner revoke` with project and session, or `owner remove_member` with project and agent. Pass one JSON object on stdin. Enrolling an existing agent updates its role. Agent names are durable identities. Re-enrolling a removed identity restores access to its inbox and authored records, so never recycle names for different agents. Removed sessions stay invalid. Only authors and project coordinators may revise shared memories.
 
-The service serializes requests. Use up to 200 projects and 100 members and sessions per project. Overview displays recent activity and the first page of active leases. Its `truncated` array identifies sections shortened further to fit byte limits. Messages persist until acknowledged and remain in storage afterwards. Advisory leases expire on daemon restart. External resources need their own fencing if stale writers could cause damage. Keep local backups private. This preview has no automatic retention, cloud access, OAuth HTTP endpoint or provider wake mechanism.
+The service serializes requests. Use up to 200 projects and 100 members and sessions per project. Overview displays recent activity and the first page of active leases. Its `truncated` array identifies sections shortened further to fit byte limits. Messages persist until acknowledged and remain in storage afterwards. Advisory leases expire on daemon restart. External resources need their own fencing if stale writers could cause damage. Keep local backups private. This preview has no automatic retention, cloud access or provider wake mechanism.
 
 ## Development
 

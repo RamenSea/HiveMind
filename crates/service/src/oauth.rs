@@ -15,12 +15,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 use url::Url;
 
-pub type Grants = Arc<Mutex<HashMap<String, Instant>>>;
+pub type Grants = Arc<Mutex<HashMap<String, Duration>>>;
 const CLIENT: &str = "hivemind-local";
 pub const SCOPE: &str = "hivemind:tools";
 const TTL: u64 = 300;
@@ -65,7 +65,7 @@ struct Exchange {
 
 struct Code {
     challenge: String,
-    expires: Instant,
+    expires: Duration,
     issued: Option<String>,
 }
 
@@ -73,7 +73,7 @@ struct Server {
     issuer: String,
     redirect: String,
     approval: String,
-    requests: Mutex<HashMap<String, (Instant, Authorization)>>,
+    requests: Mutex<HashMap<String, (Duration, Authorization)>>,
     codes: Mutex<HashMap<String, Code>>,
     grants: Grants,
 }
@@ -116,7 +116,7 @@ impl Server {
         client == CLIENT && redirect == self.redirect && resource == format!("{}/mcp", self.issuer)
     }
 
-    fn begin(&self, request: Authorization, now: Instant) -> Result<String, &'static str> {
+    fn begin(&self, request: Authorization, now: Duration) -> Result<String, &'static str> {
         if !self.matches(&request.client_id, &request.redirect_uri, &request.resource)
             || request.response_type != "code"
             || request.state.is_empty()
@@ -140,7 +140,7 @@ impl Server {
         Ok(id)
     }
 
-    fn approve(&self, form: Consent, now: Instant) -> Result<Url, &'static str> {
+    fn approve(&self, form: Consent, now: Duration) -> Result<Url, &'static str> {
         let (expires, req) = self
             .requests
             .lock()
@@ -186,7 +186,7 @@ impl Server {
         Ok(location)
     }
 
-    fn redeem(&self, form: Exchange, now: Instant) -> Result<String, &'static str> {
+    fn redeem(&self, form: Exchange, now: Duration) -> Result<String, &'static str> {
         if form.grant_type != "authorization_code" {
             return Err("unsupported_grant_type");
         }
@@ -233,7 +233,7 @@ async fn authorize(
     let Ok(Query(req)) = query else {
         return failure("invalid_request");
     };
-    let id = match s.begin(req, Instant::now()) {
+    let id = match s.begin(req, crate::transport::elapsed()) {
         Ok(id) => id,
         Err(err) => return failure(err),
     };
@@ -267,7 +267,7 @@ async fn consent(
     let Ok(Form(input)) = form else {
         return failure("invalid_request");
     };
-    match s.approve(input, Instant::now()) {
+    match s.approve(input, crate::transport::elapsed()) {
         Ok(location) => Redirect::to(location.as_str()).into_response(),
         Err(err) => failure(err),
     }
@@ -284,7 +284,7 @@ async fn token(
     if headers.contains_key(header::AUTHORIZATION) {
         return failure("invalid_client");
     }
-    match s.redeem(input, Instant::now()) {
+    match s.redeem(input, crate::transport::elapsed()) {
         Ok(value) => (
             [(header::PRAGMA, "no-cache")],
             Json(
@@ -332,7 +332,7 @@ mod tests {
             decision: "allow".into(),
         }
     }
-    fn approved(server: &Server, now: Instant) -> Exchange {
+    fn approved(server: &Server, now: Duration) -> Exchange {
         let id = server.begin(request(), now).unwrap();
         let url = server.approve(allow(id), now).unwrap();
         let fields: Vec<_> = url.query_pairs().collect();
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn callback_pkce_and_scope_are_fixed_before_consent() {
         let s = setup();
-        let now = Instant::now();
+        let now = crate::transport::elapsed();
         for bad in [
             Authorization {
                 redirect_uri: format!("{CALLBACK}/extra"),
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn stale_or_denied_consent_cannot_be_reused() {
         let s = setup();
-        let now = Instant::now();
+        let now = crate::transport::elapsed();
         let id = s.begin(request(), now).unwrap();
         let denied = s
             .approve(
@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn expires_codes_and_revokes_on_valid_replay() {
         let s = setup();
-        let now = Instant::now();
+        let now = crate::transport::elapsed();
         let expired = approved(&s, now);
         assert!(s.redeem(expired, now + Duration::from_secs(60)).is_err());
         let input = approved(&s, now);

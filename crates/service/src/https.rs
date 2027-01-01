@@ -15,12 +15,12 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct Session {
     grant: String,
-    expires: Instant,
+    expires: Duration,
     phase: mcp::Phase,
 }
 struct Gateway {
@@ -84,7 +84,7 @@ fn dispatch(g: &Gateway, headers: &HeaderMap, body: &[u8]) -> Response {
         .lock()
         .ok()
         .and_then(|tokens| tokens.get(&grant).copied());
-    let Some(expires) = expiry.filter(|t| *t > Instant::now()) else {
+    let Some(expires) = expiry.filter(|t| *t > crate::transport::elapsed()) else {
         return unauthorized(g);
     };
     if transport::request(&g.token, "session_status", json!({})).is_err() {
@@ -98,7 +98,7 @@ fn dispatch(g: &Gateway, headers: &HeaderMap, body: &[u8]) -> Response {
     let Ok(mut sessions) = g.sessions.lock() else {
         return Status::INTERNAL_SERVER_ERROR.into_response();
     };
-    let now = Instant::now();
+    let now = crate::transport::elapsed();
     if expires <= now
         || !g
             .grants
