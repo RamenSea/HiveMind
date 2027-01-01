@@ -7,6 +7,17 @@ use uuid::Uuid;
 
 const USAGE: &str = "usage: hivemind-db init | start | stop | create | list | connect ID | suspend ID | resume ID | delete ID --confirm ID";
 
+const CHECKED_ALLOCATIONS: &str = "
+    SELECT a.id, d.oid AS db_oid,
+        CASE WHEN r.oid=a.role_oid AND NOT r.rolsuper
+            AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+            AND (d.oid=a.db_oid OR (d.oid IS NULL AND a.state='deleting')
+                 OR (a.db_oid IS NULL AND a.state='creating' AND d.oid IS NULL))
+            THEN a.state ELSE 'quarantine' END AS state
+    FROM public.allocations a
+    LEFT JOIN pg_roles r ON r.rolname=a.id
+    LEFT JOIN pg_database d ON d.datname=a.id";
+
 fn allocation(id: &str) -> Result<&str> {
     let suffix = id.strip_prefix("hm_").ok_or("invalid allocation")?;
     if suffix.len() != 32
@@ -42,15 +53,7 @@ impl Cluster {
 
     fn state(&self, id: &str) -> Result<String> {
         let state = self.sql(&format!(
-            "SELECT CASE WHEN r.oid=a.role_oid AND NOT r.rolsuper
-                AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
-                AND (d.oid=a.db_oid OR (d.oid IS NULL AND state='deleting')
-                     OR (a.db_oid IS NULL AND state='creating' AND d.oid IS NULL))
-                THEN state ELSE 'quarantine' END
-            FROM public.allocations a
-            LEFT JOIN pg_roles r ON r.rolname=a.id
-            LEFT JOIN pg_database d ON d.datname=a.id
-            WHERE a.id='{id}'"
+            "SELECT state FROM ({CHECKED_ALLOCATIONS}) v WHERE id='{id}'"
         ))?;
         match state.as_str() {
             "" => Err("unknown allocation".into()),
@@ -174,11 +177,13 @@ fn run(args: &[String]) -> Result<()> {
         ("list", []) => {
             println!(
                 "{}",
-                db.sql(
-                    "SELECT COALESCE(json_agg(v),'[]') FROM (SELECT id,state,
-                CASE WHEN d.oid=a.db_oid THEN pg_database_size(d.oid) END AS bytes
-                FROM public.allocations a LEFT JOIN pg_database d ON d.datname=a.id ORDER BY id) v"
-                )?
+                db.sql(&format!(
+                    "SELECT COALESCE(json_agg(v ORDER BY id),'[]') FROM (
+                        SELECT id, state, CASE WHEN state <> 'quarantine'
+                            THEN pg_database_size(db_oid) END AS bytes
+                        FROM ({CHECKED_ALLOCATIONS}) checked
+                    ) v"
+                ))?
             );
             Ok(())
         }

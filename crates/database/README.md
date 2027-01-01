@@ -22,7 +22,7 @@ The last command opens an interactive `psql` session under the generated allocat
 
 ## Lifecycle and recovery
 
-`list` prints a JSON array of allocation IDs, lifecycle states and storage use in bytes. The catalog permits 32 allocations, four client connections per allocation and 40 connections across the cluster. Monitor free disk space separately. There is no hard storage quota, automatic expiration, automatic backup, agent grant or project membership integration. Back up PostgreSQL separately before relying on it for valuable data.
+`list` prints a JSON array of allocation IDs, lifecycle states and storage use in bytes. A role or database identity mismatch appears as `quarantine` with a null size and requires owner inspection. The catalog permits 32 allocations, four client connections per allocation and 40 connections across the cluster. Monitor free disk space separately. There is no hard storage quota, automatic expiration, automatic backup, agent grant or project membership integration. Back up PostgreSQL separately before relying on it for valuable data.
 
 ```sh
 "$db" suspend "$allocation"

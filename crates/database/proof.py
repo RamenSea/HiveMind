@@ -48,6 +48,9 @@ def proof(binary, directory):
         run(binary, "delete", "postgres", "--confirm", "postgres", denied=True)
         assert len(json.loads(run(binary, "list"))) == 2
         admin(f"UPDATE public.allocations SET db_oid=0 WHERE id='{first}'")
+        listed = {row["id"]: row for row in json.loads(run(binary, "list"))}
+        assert listed[first]["state"] == "quarantine" and listed[first]["bytes"] is None
+        assert listed[second]["state"] == "ready" and listed[second]["bytes"] > 0
         run(binary, "delete", first, "--confirm", first, denied=True)
         assert direct(first, first, "SELECT n FROM sample") == "4"
         admin(f"UPDATE public.allocations SET db_oid=(SELECT oid FROM pg_database "
