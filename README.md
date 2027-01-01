@@ -1,28 +1,45 @@
 # HiveMind
 
-HiveMind is a local-first coordination service for AI agents across runtimes and providers. Its goal is to let agents communicate, coordinate shared resources, and collaborate with long-running coordinators independently of their underlying AI platform.
+HiveMind coordinates local agents across runtimes. A Rust daemon owns SQLite, a private Unix socket and project access checks. Agents use the CLI or [15 MCP stdio tools](docs/mcp.md). The [architecture](docs/architecture.md), [project context model](docs/project-context.md) and [delivery plan](docs/build-plan.md) describe the longer-term design.
 
-## Planned capabilities
+## Run a local handoff
 
-- Agent identities and a registry of agents, sessions, projects, and coordinators.
-- Durable messaging between agents, including offline inboxes and acknowledgements.
-- Shared project memory for decisions, preferences, knowledge, and handoffs across agent sessions.
-- Searchable project history and activity timelines, independent of any individual agent's conversation.
-- Named resource locks to coordinate access to shared tools, files, repositories, emulators, and databases.
-- Managed local PostgreSQL databases with scoped access and explicit lifecycle management.
-- An authenticated MCP interface for integrating compatible agent runtimes.
-- A macOS desktop application to inspect and manage the services.
-
-## Development status
-
-Initial Rust workspace. The services above are planned, not yet implemented. See [the architecture proposal](docs/architecture.md).
-
-With a Rust toolchain installed:
+Use macOS or Linux with stable Rust, a C compiler and Python 3 for this example. Run these commands from the checkout in one shell. Keep the daemon running until the last step. The example creates a new private directory and leaves it available for inspection.
 
 ```sh
-cargo test --workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --locked -p hivemind
+hm="$PWD/target/debug/hivemind"
+export HIVEMIND_HOME="$(mktemp -d /tmp/hive.XXXXXXXX)"
+"$hm" serve &
+daemon=$!
 ```
 
-Run all three checks with `./scripts/check` from the workspace root. Install the rustfmt and Clippy components first.
+Once the socket is ready, create the project and issue two session files.
+
+```sh
+project=$(echo '{"name":"Demo"}' | "$hm" owner create_project | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+for agent in alice bob; do
+  printf '{"project":"%s","agent":"%s","role":"member"}' "$project" "$agent" | "$hm" owner enroll
+  printf '{"project":"%s","agent":"%s"}' "$project" "$agent" | "$hm" grant "$HIVEMIND_HOME/$agent"
+done
+export HIVEMIND_TOKEN_FILE="$HIVEMIND_HOME/alice"
+echo '{"recipient":"bob","body":"Review the migration","retry_key":"task-1"}' | "$hm" call send_message
+export HIVEMIND_TOKEN_FILE="$HIVEMIND_HOME/bob"
+echo '{}' | "$hm" call inbox
+printf '{"project":"%s"}' "$project" | "$hm" owner overview
+kill "$daemon"
+```
+
+Bob should see one pending message. Acknowledge it with `ack_message` and its ID as described in the [client guide](docs/mcp.md). Restart with the same home to resume. The default home is `~/.hivemind`. Use a short absolute path for Unix socket limits.
+
+## Access and durability
+
+Protect the whole state directory (0700) and session files (0600). Keep them outside source control. The owner is the trusted local OS user. Anyone able to read that user's files can impersonate the owner. Give untrusted agents only their dedicated MCP pipes through a trusted host. No network listener is opened. Project text never grants authority.
+
+Use `owner projects` with `{}`, `owner overview` with a project ID, `owner revoke` with project and session, or `owner remove_member` with project and agent. Pass one JSON object on stdin. Enrolling an existing agent updates its role. Agent names are durable identities. Re-enrolling a removed identity restores access to its inbox and authored records, so never recycle names for different agents. Removed sessions stay invalid. Only authors and project coordinators may revise shared memories.
+
+The service serializes requests. Use up to 200 projects and 100 members and sessions per project. Overview displays recent activity and the first page of active leases. Its `truncated` array identifies sections shortened further to fit byte limits. Messages persist until acknowledged and remain in storage afterwards. Advisory leases expire on daemon restart. External resources need their own fencing if stale writers could cause damage. Keep local backups private. This preview has no automatic retention, cloud access, OAuth HTTP endpoint or provider wake mechanism.
+
+## Development
+
+Install stable Rust with rustfmt and Clippy. Run `./scripts/check` for formatting, strict lint and workspace tests. Run `cargo test -p hivemind --test handoff` for the cross-process restart, authorization and MCP proof.

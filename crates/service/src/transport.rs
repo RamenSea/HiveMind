@@ -1,0 +1,251 @@
+use super::*;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+const REQUEST: usize = 65536;
+const RESPONSE: usize = 262144;
+const TIMEOUT: Duration = Duration::from_secs(3);
+fn home() -> Result<PathBuf> {
+    let dir = if let Some(d) = env::var_os("HIVEMIND_HOME") {
+        PathBuf::from(d)
+    } else {
+        PathBuf::from(env::var_os("HOME").ok_or("home")?).join(".hivemind")
+    };
+    if !dir.is_absolute() {
+        return Err("home".into());
+    }
+    Ok(dir)
+}
+fn private(path: &Path, dir: bool) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    if m.uid() != rustix::process::geteuid().as_raw()
+        || m.mode() & 0o077 != 0
+        || (if dir { !m.is_dir() } else { !m.is_file() })
+    {
+        return Err("denied".into());
+    }
+    Ok(())
+}
+fn read_key(path: &Path, prefix: &str) -> Result<String> {
+    private(path, false)?;
+    let mut token = String::new();
+    File::open(path)?.take(128).read_to_string(&mut token)?;
+    if !token.starts_with(prefix) || token.len() != prefix.len() + 72 {
+        return Err("denied".into());
+    }
+    Ok(token)
+}
+fn create(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+fn parse(buf: &[u8]) -> Result<Value> {
+    serde_json::from_slice(buf).map_err(|_| "invalid".into())
+}
+fn receive(stream: &mut UnixStream, max: usize) -> Result<Value> {
+    let start = Instant::now();
+    let mut buf = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        stream.set_read_timeout(Some(TIMEOUT.checked_sub(start.elapsed()).ok_or("timeout")?))?;
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err("io".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > max {
+            return Err("too_large".into());
+        }
+        if buf.contains(&b'\n') {
+            return parse(&buf);
+        }
+    }
+}
+fn send(stream: &mut UnixStream, mut data: String) -> Result<()> {
+    data.push('\n');
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.write_all(data.as_bytes())?;
+    Ok(())
+}
+pub fn request(token: &str, op: &str, args: Value) -> Result<Value> {
+    let dir = home()?;
+    private(&dir, true)?;
+    let mut stream = UnixStream::connect(dir.join("daemon.sock"))?;
+    let req = json!({"token":token,"op":op,"args":args}).to_string();
+    if req.len() >= REQUEST {
+        return Err("too_large".into());
+    }
+    send(&mut stream, req)?;
+    let mut response = receive(&mut stream, RESPONSE)?;
+    if let Some(err) = response["error"].as_str() {
+        return Err(match err {
+            "denied" => "denied",
+            "not_found" => "not_found",
+            "conflict" => "conflict",
+            "invalid" => "invalid",
+            "too_large" => "too_large",
+            "lease_lost" => "lease_lost",
+            "busy" => "busy",
+            "capacity" => "capacity",
+            "storage" => "storage",
+            "unknown_operation" => "unknown_operation",
+            _ => "rejected",
+        }
+        .into());
+    }
+    response
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or("invalid".into())
+}
+fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
+    let token = field(req, "token", 128)?;
+    let op = field(req, "op", 64)?;
+    let args = &req["args"];
+    if !args.is_object() {
+        return Err("invalid".into());
+    }
+    let tx = db.transaction()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock")?
+        .as_millis() as i64;
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Monotonic;
+    let t = rustix::time::clock_gettime(clock);
+    let tick = t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    let result = if digest(token) == owner {
+        registry::admin(&tx, op, args, now, tick)?
+    } else {
+        let a = registry::actor(&tx, token, now, tick)?;
+        domain(&tx, &a, op, args)?
+    };
+    let reply = json!({"result":result}).to_string();
+    if reply.len() >= RESPONSE {
+        return Err("too_large".into());
+    }
+    tx.commit()?;
+    Ok(reply)
+}
+fn serve(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    private(dir, true)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("lock"))?;
+    lock.try_lock().map_err(|_| "already_running")?;
+    let key = dir.join("owner");
+    let store = dir.join("state.sqlite");
+    if !key.try_exists()? && !store.try_exists()? {
+        let mut f = create(&key)?;
+        write!(f, "owner-{}{}", id(), id())?;
+        f.sync_all()?;
+    }
+    let owner = digest(&read_key(&key, "owner-")?);
+    let mut db = Connection::open(store)?;
+    init(&mut db)?;
+    let socket = dir.join("daemon.sock");
+    if socket.try_exists()? {
+        if !fs::symlink_metadata(&socket)?.file_type().is_socket() {
+            return Err("socket_path".into());
+        }
+        fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(socket)?;
+    for incoming in listener.incoming() {
+        let mut stream = incoming?;
+        let reply = receive(&mut stream, REQUEST)
+            .and_then(|v| handle(&mut db, &owner, &v))
+            .unwrap_or_else(|e| json!({"error":e.0}).to_string());
+        let _ = send(&mut stream, reply);
+    }
+    Ok(())
+}
+fn grant(owner: &str, args: Value, destination: &Path) -> Result<Value> {
+    match fs::symlink_metadata(destination) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err("io".into()),
+    }
+    let staging = destination.with_file_name(format!(".hivemind-{}", id()));
+    let mut file = create(&staging)?;
+    let project = args["project"].clone();
+    let result = (|| {
+        let issued = request(owner, "grant", args)?;
+        let session = field(&issued, "session", 36)?;
+        let mut publish = || -> Result<()> {
+            file.write_all(field(&issued, "token", 128)?.as_bytes())?;
+            file.sync_all()?;
+            fs::hard_link(&staging, destination)?;
+            Ok(())
+        };
+        if let Err(e) = publish() {
+            request(
+                owner,
+                "revoke",
+                json!({"project":project,"session":session}),
+            )?;
+            return Err(e);
+        }
+        Ok(json!({"session": session}))
+    })();
+    fs::remove_file(&staging)?;
+    result
+}
+
+pub fn run() -> Result<()> {
+    let mut argv = env::args_os().skip(1);
+    let cmd = argv.next().ok_or("usage")?;
+    let dir = home()?;
+    if cmd == "serve" {
+        return serve(&dir);
+    }
+    private(&dir, true)?;
+    let token = if cmd == "owner" || cmd == "grant" {
+        read_key(&dir.join("owner"), "owner-")?
+    } else {
+        read_key(
+            Path::new(&env::var_os("HIVEMIND_TOKEN_FILE").ok_or("denied")?),
+            "session-",
+        )?
+    };
+    if cmd == "mcp" {
+        return mcp::run(&token);
+    }
+    let target = argv.next().ok_or("usage")?;
+    if cmd != "grant" && ((cmd != "owner" && cmd != "call") || target == "grant") {
+        return Err("usage".into());
+    }
+    let mut buf = vec![];
+    std::io::stdin()
+        .take(REQUEST as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > REQUEST {
+        return Err("too_large".into());
+    }
+    let args = parse(&buf)?;
+    let result = if cmd == "grant" {
+        grant(&token, args, Path::new(&target))?
+    } else {
+        request(&token, target.to_str().ok_or("usage")?, args)?
+    };
+    println!("{result}");
+    Ok(())
+}
