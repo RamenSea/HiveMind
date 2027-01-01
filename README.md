@@ -43,3 +43,9 @@ The service serializes requests. Use up to 200 projects and 100 members and sess
 ## Development
 
 Install stable Rust with rustfmt and Clippy. Run `./scripts/check` for formatting, strict lint and workspace tests. Run `cargo test -p hivemind --test handoff` for the cross-process restart, authorization and MCP proof.
+
+## Coordination backups
+
+Run `hivemind backup /absolute/new-backup-directory` as the owner with the original HIVEMIND_HOME. The SQLite snapshot can run while the local service is active. It excludes active sessions and leases. Protect snapshots like the live project files. They contain message bodies, history and old revisions in plain text. They do not include PostgreSQL.
+
+Restore only trusted local backups. Set HIVEMIND_HOME to a **new**, nonexistent absolute path and run `hivemind restore /absolute/new-backup-directory`. The command verifies SQLite integrity, creates a fresh owner secret and invalidates session records. Start the restored daemon and issue new credentials. Keep the original offline when switching over. A failed copy can leave a partial directory, so choose a fresh location for retries.

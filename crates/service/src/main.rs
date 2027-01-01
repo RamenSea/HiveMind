@@ -8,6 +8,7 @@ mod leases;
 mod mcp;
 mod memory;
 mod messages;
+mod recovery;
 mod registry;
 #[cfg(test)]
 mod test_support;
