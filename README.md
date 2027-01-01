@@ -2,6 +2,8 @@
 
 HiveMind coordinates local agents across runtimes. A Rust daemon owns SQLite, a private Unix socket and project access checks. Agents use the CLI or [15 MCP stdio tools](docs/mcp.md). The [architecture](docs/architecture.md), [project context model](docs/project-context.md) and [delivery plan](docs/build-plan.md) describe the longer-term design.
 
+Build the [native macOS dashboard](desktop/README.md) with `desktop/build`. The optional [PostgreSQL 16 manager](crates/database/README.md) provisions separate databases for the local owner. The coordination service runs without PostgreSQL.
+
 ## Run a local handoff
 
 Use macOS or Linux with stable Rust, a C compiler and Python 3 for this example. Run these commands from the checkout in one shell. Keep the daemon running until the last step. The example creates a new private directory and leaves it available for inspection.

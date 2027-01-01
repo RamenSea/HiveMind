@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Print a per-user launch agent for the CLI bundled with a local app."""
+import plistlib
+import sys
+from pathlib import Path
+
+if len(sys.argv) != 2:
+    raise SystemExit("usage: desktop/launch-agent PATH/TO/HiveMind.app")
+binary = (Path(sys.argv[1]) / "Contents/MacOS/hivemind-cli").resolve(strict=True)
+if not binary.is_file():
+    raise SystemExit("missing bundled CLI")
+plistlib.dump({
+    "Label": "local.hivemind.daemon",
+    "ProgramArguments": [str(binary), "serve"],
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "ThrottleInterval": 30,
+    "Umask": 0o077,
+}, sys.stdout.buffer)
