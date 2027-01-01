@@ -11,3 +11,4 @@ jobs:
           persist-credentials: false
       - run: rustup component add rustfmt clippy
       - run: ./scripts/check
+      - run: python3 scripts/https-proof.py

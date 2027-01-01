@@ -13,7 +13,7 @@ The trusted host launches the adapter. Keep the owner's files and other session 
 
 ## Protocol
 
-The local adapter supports [MCP 2025-11-25 initialization](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle), [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). It offers this version during negotiation. Disconnect if the client cannot use it. No HTTP listener, wake notifications or cloud relay is provided.
+The local adapter supports [MCP 2025-11-25 initialization](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle), [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). It offers this version during negotiation. Disconnect if the client cannot use it. For HTTP clients see the [optional loopback HTTPS adapter](https.md). Wake notifications and cloud relay remain unavailable.
 
 Send one UTF-8 JSON-RPC object per line, at most 64 KiB before the newline. A missing newline or oversized frame ends the adapter. Close stdin to shut down. A minimal exchange sends these client messages one by one, waiting for replies to requests with IDs.
 
