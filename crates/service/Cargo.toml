@@ -1,0 +1,15 @@
+[package]
+name = "hivemind"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hivemind-core = { path = "../core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+rustix = { version = "1", features = ["time","process"] }
+
+[dev-dependencies]
+tempfile = "3"

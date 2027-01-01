@@ -1,0 +1,102 @@
+#![forbid(unsafe_code)]
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+mod history;
+mod leases;
+mod mcp;
+mod memory;
+mod messages;
+mod registry;
+#[cfg(test)]
+mod test_support;
+mod transport;
+
+#[derive(Debug, PartialEq)]
+struct Error(&'static str);
+impl From<&'static str> for Error {
+    fn from(s: &'static str) -> Self {
+        Self(s)
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self("storage")
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self("io")
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+fn field<'a>(v: &'a Value, k: &str, max: usize) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.contains('\0'))
+        .ok_or("invalid".into())
+}
+fn number(v: &Value, k: &str) -> Result<i64> {
+    v[k].as_i64().ok_or("invalid".into())
+}
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn digest(token: &str) -> Vec<u8> {
+    Sha256::digest(token).to_vec()
+}
+struct Actor {
+    project: String,
+    agent: String,
+    session: String,
+    role: String,
+    now: i64,
+    tick: i64,
+}
+fn event(db: &Transaction<'_>, a: &Actor, kind: &str, reference: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO events(id,project,agent,session,kind,reference,created) VALUES(?,?,?,?,?,?,?)",
+        params![id(), a.project, a.agent, a.session, kind, reference, a.now],
+    )?;
+    Ok(())
+}
+fn init(db: &mut Connection) -> Result<()> {
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction()?;
+    match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+        0 => {
+            for sql in [
+                registry::SCHEMA,
+                history::SCHEMA,
+                messages::SCHEMA,
+                memory::SCHEMA,
+                leases::SCHEMA,
+                "PRAGMA user_version=1",
+            ] {
+                tx.execute_batch(sql)?;
+            }
+        }
+        1 => (),
+        _ => return Err("schema".into()),
+    }
+    tx.execute("DELETE FROM leases", [])?;
+    tx.commit()?;
+    Ok(())
+}
+fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Value> {
+    if messages::OPS.contains(&op) {
+        messages::call(tx, a, op, args)
+    } else if memory::OPS.contains(&op) {
+        memory::call(tx, a, op, args)
+    } else if leases::OPS.contains(&op) {
+        leases::call(tx, a, op, args)
+    } else {
+        history::call(tx, a, op, args)
+    }
+}
+fn main() {
+    if let Err(e) = transport::run() {
+        eprintln!("HiveMind: {}", e.0);
+        std::process::exit(1)
+    }
+}
