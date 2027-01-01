@@ -146,6 +146,16 @@ def verify(port, callback, root, restart, revoke):
     first, exchange = session()
     result = json.loads(request("/mcp", body=inbox, headers=first)[1])["result"]
     assert json.loads(result["content"][0]["text"])["messages"] == []
+    def tool(name, arguments, request_id):
+        body = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}
+        reply = json.loads(request("/mcp", body=body, headers=first)[1])
+        assert not reply["result"]["isError"]
+        return json.loads(reply["result"]["content"][0]["text"])
+
+    tool("set_capabilities", {"capabilities": ["review"]}, 3)
+    directory = tool("list_agents", {"capability": "review"}, 4)
+    assert directory["agents"] == [{"agent": "alice", "role": "member", "capabilities": ["review"]}]
     request("/token", 400, form=exchange)
     request("/mcp", 401, body=inbox, headers=first)
     second, _ = session()
