@@ -140,10 +140,13 @@ fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
     tx.commit()?;
     Ok(reply)
 }
-fn serve(dir: &Path) -> Result<()> {
-    if !dir.try_exists()? {
-        fs::DirBuilder::new().mode(0o700).create(dir)?;
-    }
+pub(crate) fn create_owner(key: &Path) -> Result<()> {
+    let mut f = create(key)?;
+    write!(f, "owner-{}{}", id(), id())?;
+    f.sync_all()?;
+    Ok(())
+}
+pub(crate) fn lock_directory(dir: &Path) -> Result<File> {
     private(dir, true)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -152,12 +155,20 @@ fn serve(dir: &Path) -> Result<()> {
         .mode(0o600)
         .open(dir.join("lock"))?;
     lock.try_lock().map_err(|_| "already_running")?;
+    Ok(lock)
+}
+fn serve(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    let _lock = lock_directory(dir)?;
+    if dir.join("backup.sqlite").try_exists()? || dir.join("staging.sqlite").try_exists()? {
+        return Err("snapshot_directory".into());
+    }
     let key = dir.join("owner");
     let store = dir.join("state.sqlite");
     if !key.try_exists()? && !store.try_exists()? {
-        let mut f = create(&key)?;
-        write!(f, "owner-{}{}", id(), id())?;
-        f.sync_all()?;
+        create_owner(&key)?;
     }
     let owner = digest(&read_key(&key, "owner-")?);
     let mut db = Connection::open(store)?;
@@ -214,6 +225,15 @@ pub fn run() -> Result<()> {
     let mut argv = env::args_os().skip(1);
     let cmd = argv.next().ok_or("usage")?;
     let dir = home()?;
+    if cmd == "restore" || cmd == "backup" {
+        let backup = PathBuf::from(argv.next().ok_or("usage")?);
+        if cmd == "restore" {
+            private(&backup, true)?;
+            return recovery::copy_store(&backup, &dir, true);
+        }
+        private(&dir, true)?;
+        return recovery::copy_store(&dir, &backup, false);
+    }
     if cmd == "serve" {
         return serve(&dir);
     }

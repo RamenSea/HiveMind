@@ -1,0 +1,9 @@
+[package]
+name = "hivemind-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustix = { version = "1", features = ["process"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

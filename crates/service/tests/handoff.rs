@@ -190,3 +190,57 @@ fn rejected_grant_leaves_path_available_and_retry_preserves_issued_token() {
         json!([{"id":issued["session"], "agent":"alice"}])
     );
 }
+
+#[test]
+fn private_snapshot_keeps_history_but_invalidates_grants() {
+    let tmp = tempfile::Builder::new()
+        .prefix("hm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = tmp.path().join("original");
+    let backup = tmp.path().join("backup");
+    let fresh = tmp.path().join("new");
+    let _server = serve(&dir);
+    let p = run(&dir, "owner", "create_project", json!({"name":"Build"})).unwrap();
+    let member = json!({"project":p["id"],"agent":"alice","role":"member"});
+    run(&dir, "owner", "enroll", member.clone()).unwrap();
+    run(&dir, "grant", "alice", member).unwrap();
+    assert!(command(&dir)
+        .arg("backup")
+        .arg(&backup)
+        .status()
+        .unwrap()
+        .success());
+    assert!(!command(&dir)
+        .arg("restore")
+        .arg(&backup)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(command(&fresh)
+        .arg("restore")
+        .arg(&backup)
+        .status()
+        .unwrap()
+        .success());
+    let _fresh = serve(&fresh);
+    let view = run(&fresh, "owner", "overview", json!({"project":p["id"]})).unwrap();
+    assert_eq!(view["sessions"], json!([]));
+    assert_eq!(view["members"][0]["agent"], "alice");
+    assert_eq!(view["events"][0]["kind"], "grant");
+    assert!(
+        std::fs::read(dir.join("owner")).unwrap() != std::fs::read(fresh.join("owner")).unwrap()
+    );
+    assert!(run(&dir, "alice", "inbox", json!({})).is_some());
+    std::fs::write(backup.join("backup.sqlite"), "bad").unwrap();
+    let bad = tmp.path().join("bad");
+    assert!(!command(&bad)
+        .arg("restore")
+        .arg(&backup)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!bad.exists());
+}
