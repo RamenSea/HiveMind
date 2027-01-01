@@ -48,3 +48,41 @@ impl World {
         self.now += ms;
     }
 }
+
+#[test]
+fn upgrade_preserves_an_existing_session_and_enables_discovery() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let tx = db.transaction().unwrap();
+    initial_schema(&tx).unwrap();
+    tx.execute_batch(
+        "INSERT INTO projects VALUES ('p','Demo');
+ INSERT INTO members VALUES ('p','alice','coordinator');",
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO sessions VALUES ('s','p','alice',?)",
+        [digest("existing")],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    init(&mut db).unwrap();
+    let mut w = World {
+        db,
+        now: 0,
+        time: 0,
+    };
+    w.run(
+        "existing",
+        "set_capabilities",
+        json!({"capabilities":["swift"]}),
+    )
+    .unwrap();
+    init(&mut w.db).unwrap();
+    let view = w
+        .run("existing", "list_agents", json!({"capability":"swift"}))
+        .unwrap();
+    assert_eq!(
+        view["agents"],
+        json!([{"agent":"alice","role":"coordinator","capabilities":["swift"]}])
+    );
+}

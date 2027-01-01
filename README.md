@@ -1,6 +1,6 @@
 # HiveMind
 
-HiveMind coordinates local agents across runtimes. A Rust daemon owns SQLite, a private Unix socket and project access checks. Agents use the CLI or [15 MCP stdio tools](docs/mcp.md). The [architecture](docs/architecture.md), [project context model](docs/project-context.md) and [delivery plan](docs/build-plan.md) describe the longer-term design.
+HiveMind coordinates local agents across runtimes. A Rust daemon owns SQLite, a private Unix socket and project access checks. Agents use the CLI or [17 MCP stdio tools](docs/mcp.md). The [architecture](docs/architecture.md), [project context model](docs/project-context.md) and [delivery plan](docs/build-plan.md) describe the longer-term design.
 
 Build the [native macOS dashboard](desktop/README.md) with `desktop/build`. The optional [PostgreSQL 16 manager](crates/database/README.md) provisions separate databases for the local owner. The coordination service runs without PostgreSQL.
 
@@ -51,3 +51,7 @@ Install stable Rust with rustfmt and Clippy. Run `./scripts/check` for formattin
 Run `hivemind backup /absolute/new-backup-directory` as the owner with the original HIVEMIND_HOME. The SQLite snapshot can run while the local service is active. It excludes active sessions and leases. Protect snapshots like the live project files. They contain message bodies, history and old revisions in plain text. They do not include PostgreSQL.
 
 Restore only trusted local backups. Set HIVEMIND_HOME to a **new**, nonexistent absolute path and run `hivemind restore /absolute/new-backup-directory`. The command verifies SQLite integrity, creates a fresh owner secret and invalidates session records. Start the restored daemon and issue new credentials. Keep the original offline when switching over. A failed copy can leave a partial directory, so choose a fresh location for retries.
+
+## Store upgrades
+
+The daemon upgrades version 1 stores to version 2 on startup in a SQLite transaction. This adds project directory capabilities linked to sessions. Existing projects, sessions and messages survive. Restoring a backup still invalidates all sessions. Before upgrading, make a backup using the old binary. Older binaries refuse newer schemas. To roll back, restore the pre-upgrade backup into a fresh home using the old binary. Keep the upgraded store for any data written since that backup.

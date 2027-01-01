@@ -66,6 +66,18 @@ impl Tool {
 
 const TOOLS: &[Tool] = &[
     Tool {
+        name:"list_agents",
+        description:"List current project members and coordinators. Optional capability filter. Labels are self-reported and do not prove availability or permission.",
+        required:&[],
+        fields:&[("capability", Text)],
+    },
+    Tool {
+        name:"set_capabilities",
+        description:"Replace this session’s advertised capabilities. Supply at most 16 labels of 1–48 ASCII letters, digits or ._:-. An empty array clears the list.",
+        required:&["capabilities"],
+        fields:&[("capabilities", Strings)],
+    },
+    Tool {
         name: "send_message",
         description: "Send to a project member. Reuse retry_key only for the same delivery.",
         required: &["recipient", "body", "retry_key"],

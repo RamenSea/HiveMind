@@ -3,7 +3,8 @@ use rusqlite::OpenFlags;
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
 fn verify(db: &Connection) -> Result<()> {
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1
+    if !(1..=crate::SCHEMA_VERSION)
+        .contains(&db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?)
         || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
     {

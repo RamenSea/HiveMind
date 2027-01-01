@@ -1,6 +1,8 @@
 # Architecture proposal
 
-Status: initial proposal, subject to revision as integration requirements become clear.
+Status: this document records the original proposal. See the [README](../README.md) for runnable commands and the [delivery plan](build-plan.md) for the implementation sequence.
+
+The local service uses Rust, a private Unix socket and SQLite. The project directory aggregates self-reported capabilities from unrevoked sessions. The SwiftUI client bundles the owner CLI and a separate PostgreSQL 16 manager. Agents connect through stdio or an opt-in loopback HTTPS gateway. Direct PostgreSQL access stays owner-only. Remote relays, provider-specific wake integrations, hard disk quotas and enforceable fencing remain future work.
 
 ## Process model
 

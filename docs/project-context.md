@@ -1,6 +1,6 @@
 # Project memory and history
 
-Status: proposed service requirements, not yet implemented.
+Status: shared memory, revisions, event history and bounded context retrieval are available through the CLI and MCP. This document also describes future extensions. Private notes, automatic briefs, detailed structured event payloads, redaction and automated retention remain proposals.
 
 ## Why separate them?
 
