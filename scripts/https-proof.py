@@ -46,12 +46,12 @@ def running(command, env, ready):
                 time.sleep(0.02)
             else:
                 raise RuntimeError(f"{command[1]} failed to start")
-            yield
+            yield process
         finally:
             process.terminate()
 
 
-def verify(port, callback, root, revoke):
+def verify(port, callback, root, restart, revoke):
     issuer = f"https://{ADDRESS}:{port}"
     resource = issuer + "/mcp"
     redirect = f"http://{ADDRESS}:{callback}/callback"
@@ -152,8 +152,18 @@ def verify(port, callback, root, revoke):
     request("/mcp", 404, body=inbox, headers={**second, "Mcp-Session-Id": first["Mcp-Session-Id"]})
     request("/mcp", 400, body=inbox, headers={**second, "MCP-Protocol-Version": "invalid"})
     request("/mcp", body=inbox, headers=second)
-    revoke()
-    request("/mcp", 401, body=inbox, headers=second)
+    with restart(lambda: request("/mcp", 503, body=inbox, headers=second)):
+        request("/mcp", body=inbox, headers=second)
+        request("/mcp", body=inbox, headers={**second, "Content-Type": "Application/JSON; charset=utf-8"})
+        mixed = second["Authorization"].replace("Bearer ", "bEaReR  ")
+        request("/mcp", body=inbox, headers={**second, "Authorization": mixed})
+        revoke()
+        request("/mcp", 401, body=inbox, headers=second)
+
+    with socket.create_connection((ADDRESS, port), timeout=6) as tcp:
+        with tls.wrap_socket(tcp, server_hostname=ADDRESS) as idle:
+            assert idle.recv(1) == b""
+    request("/.well-known/oauth-authorization-server")
 
 
 def proof(binary, root):
@@ -169,7 +179,20 @@ def proof(binary, root):
                              stdout=subprocess.PIPE, check=True, timeout=5)
         return json.loads(out.stdout)
 
-    with running([binary, "serve"], env, lambda: (root / "daemon.sock").is_socket()):
+    def daemon_ready():
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(root / "daemon.sock"))
+            return True
+
+    with running([binary, "serve"], env, lambda: (root / "daemon.sock").is_socket()) as daemon:
+        @contextmanager
+        def restart(during_outage):
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            during_outage()
+            with running([binary, "serve"], env, daemon_ready):
+                yield
+
         project = cli("owner", "create_project", name="HTTPS")["id"]
         cli("owner", "enroll", project=project, agent="alice", role="member")
         grant = cli("grant", token, project=project, agent="alice")
@@ -190,7 +213,7 @@ def proof(binary, root):
 
             command = [binary, "https", str(port), str(callback_port), cert, key, root / "approval"]
             with running(command, env, ready):
-                verify(port, callback_port, root, revoke)
+                verify(port, callback_port, root, restart, revoke)
 
 
 if __name__ == "__main__":

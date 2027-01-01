@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use axum_server::{accept::Accept, tls_rustls::RustlsConfig};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -17,6 +18,23 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+#[derive(Clone)]
+struct Admission(Arc<tokio::sync::Semaphore>);
+
+impl<I> Accept<I, Router> for Admission {
+    type Stream = I;
+    type Service = Router;
+    type Future = std::future::Ready<std::io::Result<(I, Router)>>;
+
+    fn accept(&self, stream: I, service: Router) -> Self::Future {
+        let permit = self.0.clone().try_acquire_owned();
+        std::future::ready(match permit {
+            Ok(permit) => Ok((stream, service.layer(axum::Extension(Arc::new(permit))))),
+            Err(_) => Err(std::io::ErrorKind::WouldBlock.into()),
+        })
+    }
+}
 
 struct Session {
     grant: String,
@@ -75,7 +93,12 @@ async fn guard(State(g): State<Arc<Gateway>>, req: Request, next: Next) -> Respo
     resp
 }
 fn dispatch(g: &Gateway, headers: &HeaderMap, body: &[u8]) -> Response {
-    let Some(bearer) = one(headers, "authorization").and_then(|h| h.strip_prefix("Bearer ")) else {
+    let Some(bearer) = one(headers, "authorization").and_then(|h| {
+        let (scheme, token) = h.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("Bearer")
+            .then(|| token.trim_start_matches(' '))
+    }) else {
         return unauthorized(g);
     };
     let grant = oauth::key(bearer);
@@ -87,12 +110,17 @@ fn dispatch(g: &Gateway, headers: &HeaderMap, body: &[u8]) -> Response {
     let Some(expires) = expiry.filter(|t| *t > crate::transport::elapsed()) else {
         return unauthorized(g);
     };
-    if transport::request(&g.token, "session_status", json!({})).is_err() {
+    if let Err(e) = transport::request(&g.token, "session_status", json!({})) {
+        if e.0 != "denied" {
+            return Status::SERVICE_UNAVAILABLE.into_response();
+        }
         return unauthorized(g);
     }
-    if !one(headers, "content-type")
-        .is_some_and(|t| t.split(';').next() == Some("application/json"))
-    {
+    if !one(headers, "content-type").is_some_and(|t| {
+        t.split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    }) {
         return Status::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let Ok(mut sessions) = g.sessions.lock() else {
@@ -175,7 +203,10 @@ pub fn run(token: String, args: Vec<OsString>) -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+        let tls = RustlsConfig::from_pem_file(cert, key).await?;
+        let mut config = tls.get_inner();
+        Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = RustlsConfig::from_config(config);
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = std::net::TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
@@ -204,9 +235,35 @@ pub fn run(token: String, args: Vec<OsString>) -> Result<()> {
         let mut f = transport::create(Path::new(path))?;
         f.write_all(approval.as_bytes())?;
         f.sync_all()?;
-        axum_server::from_tcp_rustls(listener, tls)?
-            .serve(app.into_make_service())
-            .await?;
+        let admission = Admission(Arc::new(tokio::sync::Semaphore::new(32)));
+        let deadline = Duration::from_secs(3);
+        let mut server = axum_server::from_tcp_rustls(listener, tls)?
+            .map(|a| a.handshake_timeout(deadline).acceptor(admission))
+            .http1_only()
+            .first_request_timeout(deadline);
+        server
+            .http_builder()
+            .http1()
+            .header_read_timeout(deadline)
+            .keep_alive(false);
+        server.serve(app.into_make_service()).await?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_capacity_returns_only_after_service_drops() {
+        let admission = Admission(Arc::new(tokio::sync::Semaphore::new(1)));
+        let accept = || admission.accept((), Router::new()).into_inner();
+        let (_, connection) = accept().unwrap();
+        let in_flight = connection.clone();
+        drop(connection);
+        assert!(accept().is_err());
+        drop(in_flight);
+        assert!(accept().is_ok());
+    }
 }

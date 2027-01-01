@@ -17,6 +17,9 @@ The first port is the gateway. The second is reserved for the client's callback 
 
 ## Client contract
 
+Use HTTP/1.1. The gateway closes connections after each response. It accepts up to 32 concurrent connections with three-second TLS handshake, initial request and header deadlines. A failed session check during a daemon outage returns 503. Retry after the daemon recovers. A revoked session returns 401.
+
+
 | Setting | Example |
 | --- | --- |
 | Issuer and allowed browser origin | `https://127.0.0.1:8443` |
