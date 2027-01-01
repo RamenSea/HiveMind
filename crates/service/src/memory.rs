@@ -12,14 +12,15 @@ pub const OPS: &[&str] = &[
 
 pub const SCHEMA: &str = "
 CREATE TABLE memory_revisions(
-    seq INTEGER PRIMARY KEY,
+    search_id INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL,
     project TEXT NOT NULL REFERENCES projects(id),
     id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     record TEXT NOT NULL,
     UNIQUE(project,id,revision)
 );
-CREATE INDEX memory_cursor ON memory_revisions(project,seq);
+CREATE UNIQUE INDEX memory_cursor ON memory_revisions(project,seq);
 CREATE VIRTUAL TABLE memory_search USING fts5(title,body,tags);
 ";
 
@@ -77,9 +78,9 @@ fn decode(record: &str) -> Result<Value> {
 }
 
 fn load(db: &Transaction<'_>, a: &Actor, key: &str, revision: Option<i64>) -> Result<(i64, Value)> {
-    let (seq, record): (i64, String) = db
+    let (search_id, record): (i64, String) = db
         .query_row(
-            "SELECT seq,record FROM memory_revisions
+            "SELECT search_id,record FROM memory_revisions
          WHERE project=?1 AND id=?2 AND (?3 IS NULL OR revision=?3)
          ORDER BY revision DESC LIMIT 1",
             params![a.project, key, revision],
@@ -87,7 +88,7 @@ fn load(db: &Transaction<'_>, a: &Actor, key: &str, revision: Option<i64>) -> Re
         )
         .optional()?
         .ok_or("not_found")?;
-    Ok((seq, decode(&record)?))
+    Ok((search_id, decode(&record)?))
 }
 
 fn search(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
@@ -116,9 +117,9 @@ fn search(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     }
     let mut stmt = db.prepare(
         "SELECT seq,record FROM memory_revisions
-         JOIN memory_search ON memory_search.rowid=seq
+         JOIN memory_search ON memory_search.rowid=search_id
          WHERE project=?1 AND seq<?2
-           AND (?3 IS NULL OR seq IN (SELECT rowid FROM memory_search WHERE memory_search MATCH ?3))
+           AND (?3 IS NULL OR search_id IN (SELECT rowid FROM memory_search WHERE memory_search MATCH ?3))
            AND (?4 IS NULL OR json_extract(record,'$.category')=?4)
            AND (?5 IS NULL OR EXISTS(SELECT 1 FROM json_each(record,'$.tags') WHERE value=?5))
          ORDER BY seq DESC LIMIT ?6",
@@ -177,7 +178,7 @@ pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
     } else {
         let key = field(args, "id", 64)?;
         let expected = number(args, "expected_revision")?;
-        let (seq, mut record) = load(db, a, key, None)?;
+        let (search_id, mut record) = load(db, a, key, None)?;
         if record["author"] != a.agent && a.role != "coordinator" {
             return Err("denied".into());
         }
@@ -198,7 +199,7 @@ pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
         } else if op != "update_memory" || fields.len() == 2 {
             return Err("invalid".into());
         }
-        db.execute("DELETE FROM memory_search WHERE rowid=?", [seq])?;
+        db.execute("DELETE FROM memory_search WHERE rowid=?", [search_id])?;
         (key.to_owned(), expected + 1, record)
     };
     for name in EDITABLE {
@@ -217,7 +218,8 @@ pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
         return Err("invalid".into());
     }
     db.execute(
-        "INSERT INTO memory_revisions(project,id,revision,record) VALUES(?,?,?,?)",
+        "INSERT INTO memory_revisions(project,id,revision,record,seq)
+         SELECT ?1,?2,?3,?4,COALESCE(MAX(seq),0)+1 FROM memory_revisions WHERE project=?1",
         params![a.project, key, revision, serialized],
     )?;
     if record["status"] == "active" {
@@ -364,6 +366,7 @@ mod tests {
             .run("alice", "search_project_memory", json!({"limit":1}))
             .unwrap();
         assert_eq!(page["items"], json!([replacement]));
+        assert_eq!(page["next_before"], 2);
         let next = w
             .run(
                 "alice",

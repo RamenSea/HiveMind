@@ -58,14 +58,42 @@ pub fn admin(tx: &Transaction<'_>, op: &str, args: &Value, now: i64, tick: i64) 
             if let Some(q) = args.get("query") {
                 opts["query"] = q.clone()
             }
-            return Ok(json!({
-            "members":pairs(tx,"SELECT agent,role FROM members WHERE project=? ORDER BY agent LIMIT 100",&p,["agent","role"])?,
-            "sessions":pairs(tx,"SELECT id,agent FROM sessions WHERE project=? ORDER BY agent,id LIMIT 100",&p,["id","agent"])?,
-            "messages":messages::overview(tx,&p)?,
-            "leases":leases::call(tx,&a,"list_leases",&json!({}))?["leases"],
-            "events":history::page(tx,&a,&json!({}),true)?["events"],
-            "memories":memory::call(tx,&a,"search_project_memory",&opts)?["items"]
-            }));
+            let members = pairs(
+                tx,
+                "SELECT agent,role FROM members WHERE project=? ORDER BY agent",
+                &p,
+                ["agent", "role"],
+            )?;
+            let sessions = pairs(
+                tx,
+                "SELECT id,agent FROM sessions WHERE project=? ORDER BY agent,id",
+                &p,
+                ["id", "agent"],
+            )?;
+            let mut view = json!({
+                "members":members,
+                "sessions":sessions,
+                "messages":messages::overview(tx,&p)?,
+                "leases":leases::call(tx,&a,"list_leases",&json!({}))?["leases"],
+                "events":history::page(tx,&a,&json!({}),true)?["events"],
+                "memories":memory::call(tx,&a,"search_project_memory",&opts)?["items"]
+            });
+            let mut truncated = Vec::new();
+            for key in ["messages", "leases", "events", "memories"] {
+                let rows = view[key].as_array_mut().ok_or("storage")?;
+                let mut remaining = 48 * 1024;
+                for (index, row) in rows.iter().enumerate() {
+                    let bytes = row.to_string().len() + 1;
+                    if bytes > remaining {
+                        rows.truncate(index);
+                        truncated.push(key);
+                        break;
+                    }
+                    remaining -= bytes;
+                }
+            }
+            view["truncated"] = json!(truncated);
+            return Ok(view);
         }
         "enroll" => {
             let agent = field(args, "agent", 128)?;
@@ -136,4 +164,48 @@ pub fn admin(tx: &Transaction<'_>, op: &str, args: &Value, now: i64, tick: i64) 
         params![id(), p, op, reference, now],
     )?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_escaped_activity_keeps_owner_controls_available() {
+        let mut world = test_support::World::new();
+        for n in 0..32 {
+            world.run("alice", "acquire_lease", json!({
+                "namespace":"\u{1}".repeat(128), "name":format!("{n:02}{}", "\u{1}".repeat(510)), "ttl_ms":5000
+            })).unwrap();
+        }
+        for _ in 0..3 {
+            world
+                .run(
+                    "alice",
+                    "create_memory",
+                    json!({
+                        "category":"fact", "title":"title", "body":"x".repeat(8000)
+                    }),
+                )
+                .unwrap();
+        }
+        for n in 0..10 {
+            world
+                .run(
+                    "alice",
+                    "record_project_event",
+                    json!({
+                        "kind":"activity", "summary":"\u{1}".repeat(2048), "retry_key":n.to_string()
+                    }),
+                )
+                .unwrap();
+        }
+        let tx = world.db.transaction().unwrap();
+        let view = admin(&tx, "overview", &json!({"project":"p"}), 1000, 1000).unwrap();
+        assert!(json!({"result":view}).to_string().len() < 256 * 1024);
+        assert_eq!(view["members"].as_array().unwrap().len(), 2);
+        assert_eq!(view["sessions"].as_array().unwrap().len(), 3);
+        assert_eq!(view["truncated"], json!(["leases", "events"]));
+        assert_eq!(view["events"][0]["summary"], "\u{1}".repeat(2048));
+    }
 }

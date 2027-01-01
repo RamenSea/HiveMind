@@ -166,3 +166,27 @@ fn refuses_unknown_schema_and_preserves_unrelated_socket_path() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("schema"));
 }
+
+#[test]
+fn rejected_grant_leaves_path_available_and_retry_preserves_issued_token() {
+    let tmp = tempfile::Builder::new()
+        .prefix("hm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = tmp.path().join("state");
+    let _daemon = serve(&dir);
+    let p = run(&dir, "owner", "create_project", json!({"name":"Build"})).unwrap();
+    let member = json!({"project":p["id"], "agent":"alice", "role":"member"});
+    let grant = || run(&dir, "grant", "alice", member.clone());
+    assert!(grant().is_none());
+    assert!(!dir.join("alice").exists());
+    run(&dir, "owner", "enroll", member.clone()).unwrap();
+    let issued = grant().unwrap();
+    assert!(grant().is_none());
+    assert!(run(&dir, "alice", "inbox", json!({})).is_some());
+    let view = run(&dir, "owner", "overview", json!({"project":p["id"]})).unwrap();
+    assert_eq!(
+        view["sessions"],
+        json!([{"id":issued["session"], "agent":"alice"}])
+    );
+}

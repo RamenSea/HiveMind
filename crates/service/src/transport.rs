@@ -179,6 +179,37 @@ fn serve(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn grant(owner: &str, args: Value, destination: &Path) -> Result<Value> {
+    match fs::symlink_metadata(destination) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err("io".into()),
+    }
+    let staging = destination.with_file_name(format!(".hivemind-{}", id()));
+    let mut file = create(&staging)?;
+    let project = args["project"].clone();
+    let result = (|| {
+        let issued = request(owner, "grant", args)?;
+        let session = field(&issued, "session", 36)?;
+        let mut publish = || -> Result<()> {
+            file.write_all(field(&issued, "token", 128)?.as_bytes())?;
+            file.sync_all()?;
+            fs::hard_link(&staging, destination)?;
+            Ok(())
+        };
+        if let Err(e) = publish() {
+            request(
+                owner,
+                "revoke",
+                json!({"project":project,"session":session}),
+            )?;
+            return Err(e);
+        }
+        Ok(json!({"session": session}))
+    })();
+    fs::remove_file(&staging)?;
+    result
+}
+
 pub fn run() -> Result<()> {
     let mut argv = env::args_os().skip(1);
     let cmd = argv.next().ok_or("usage")?;
@@ -198,18 +229,10 @@ pub fn run() -> Result<()> {
     if cmd == "mcp" {
         return mcp::run(&token);
     }
-    let op = if cmd == "grant" {
-        "grant".to_string()
-    } else {
-        let op = argv
-            .next()
-            .and_then(|x| x.into_string().ok())
-            .ok_or("usage")?;
-        if (cmd != "owner" && cmd != "call") || op == "grant" {
-            return Err("usage".into());
-        }
-        op
-    };
+    let target = argv.next().ok_or("usage")?;
+    if cmd != "grant" && ((cmd != "owner" && cmd != "call") || target == "grant") {
+        return Err("usage".into());
+    }
     let mut buf = vec![];
     std::io::stdin()
         .take(REQUEST as u64 + 1)
@@ -218,17 +241,11 @@ pub fn run() -> Result<()> {
         return Err("too_large".into());
     }
     let args = parse(&buf)?;
-    let mut out = if cmd == "grant" {
-        Some(create(Path::new(&argv.next().ok_or("usage")?))?)
+    let result = if cmd == "grant" {
+        grant(&token, args, Path::new(&target))?
     } else {
-        None
+        request(&token, target.to_str().ok_or("usage")?, args)?
     };
-    let mut result = request(&token, &op, args)?;
-    if let Some(f) = out.as_mut() {
-        f.write_all(field(&result, "token", 128)?.as_bytes())?;
-        f.sync_all()?;
-        result.as_object_mut().ok_or("invalid")?.remove("token");
-    }
     println!("{result}");
     Ok(())
 }
