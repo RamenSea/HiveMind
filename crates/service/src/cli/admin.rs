@@ -172,11 +172,7 @@ pub(super) fn execute(opts: &ArgMatches) -> Result<Option<Value>> {
         ("gateway", "serve") => {
             let argv = ["port", "callback-port", "cert", "key", "approval-file"]
                 .map(|key| m.get_one::<PathBuf>(key).unwrap().clone().into_os_string());
-            return https::run(
-                transport::agent_token(opts.get_one("token-file"))?,
-                argv.into(),
-            )
-            .map(|_| None);
+            return https::run(super::session(opts)?, argv.into()).map(|_| None);
         }
         ("db", _) => {
             return hivemind_db::execute(sub)

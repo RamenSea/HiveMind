@@ -33,6 +33,10 @@ fn offline_help_and_json_failures_need_no_credentials_or_writable_home() {
     failure(run(&["--json", "inbox"]), 3, "unauthenticated");
     failure(run(&["inbox", "--wait", "0s", "--json"]), 2, "usage");
     failure(run(&["--json", "mcp", "serve"]), 2, "interactive_command");
+    let gateway = run(&[
+        "admin", "gateway", "serve", "8443", "8484", "cert", "key", "approval",
+    ]);
+    assert_eq!(gateway.status.code(), Some(3));
     assert!(!home.exists());
 }
 

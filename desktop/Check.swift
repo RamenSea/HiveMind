@@ -10,6 +10,8 @@ struct Check {
 
     @MainActor
     static func main() async throws {
+        let limit = Data(#"{"v":1,"ok":false,"error":{"code":"capacity"}}"#.utf8)
+        try require(Client.failure(status: 7, result: limit) == .capacity)
         let model = Workspace()
         await model.update()
         try require(model.failure == .offline)

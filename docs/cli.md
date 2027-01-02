@@ -111,7 +111,7 @@ hm lease renew "$lease" --ttl 5m --key parser-46
 hm lease release "$lease"
 ```
 
-Only the acquiring session can renew or release its lease. Stop protected work on expiry, revocation or daemon restart. Reacquire with a fresh key and recheck changes. Wait and lease durations take positive integers with `ms`, `s`, `m` or `h` up to one hour.
+Only the acquiring session can renew or release its lease. A temporary session caps the lease at its own expiry, so check the returned `remaining_ms`. Stop protected work on expiry, revocation or daemon restart. Reacquire with a fresh key and recheck changes. Wait and lease durations take positive integers with `ms`, `s`, `m` or `h` up to one hour.
 
 ## Automation and retries
 

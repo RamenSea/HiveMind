@@ -53,11 +53,11 @@ fn offline_handoff_through_local_clients() {
     writeln!(
         stream,
         "{}",
-        json!({"token":token,"op":"projects","args":{}})
+        json!({"v":1,"token":token,"operation":"projects","args":{}})
     )
     .unwrap();
     let denied: Value = serde_json::from_reader(stream).unwrap();
-    assert!(denied.get("error").is_some() && denied.get("result").is_none());
+    assert_eq!(denied, json!({"error":"unknown_operation"}));
     let alice = |args: &[&str]| data(as_agent(d, "alice").args(args).output().unwrap());
     let decision = alice(&[
         "record",
@@ -493,4 +493,46 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
     assert_eq!(agent(&["lease", "list"])["leases"][0]["lease_id"], key);
     agent(&["lease", "release", key]);
     assert_eq!(agent(&["lease", "list"])["leases"], json!([]));
+}
+
+#[test]
+fn temporary_grant_is_not_dispatchable_by_an_unversioned_daemon() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tmp.path();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = dir.join("owner");
+    std::fs::write(&owner, format!("owner-{}", "x".repeat(72))).unwrap();
+    std::fs::set_permissions(owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+    let mut client = command(dir)
+        .args([
+            "admin", "session", "launch", "p", "alice", "--", "hm", "brief",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < timeout && client.try_wait().unwrap().is_none());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    writeln!(stream, "{}", json!({"error":"invalid"})).unwrap();
+    assert!(!client.wait().unwrap().success());
+    assert!(request.get("op").is_none());
+    assert_eq!(request["operation"], "grant");
+    assert_eq!(request["args"]["temporary"], true);
 }

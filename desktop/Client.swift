@@ -41,6 +41,7 @@ struct Overview: Decodable {
 
 enum ClientError: String, Error {
     case offline = "Start the HiveMind daemon, then refresh."
+    case capacity = "The project, member or session limit has been reached."
     case denied = "Owner access denied. Check the local HiveMind home and refresh."
     case rejected = "The daemon rejected the request. Check your input and refresh."
     case unavailable = "The selected project is outside the displayed list. Choose another project or use the owner CLI."
@@ -69,6 +70,27 @@ enum Client {
         return try await run(command)
     }
 
+    static func failure(status: Int32, result: Data) -> ClientError {
+        switch status {
+        case 7:
+            struct Failure: Decodable {
+                struct Detail: Decodable { let code: String }
+                let v: Int
+                let error: Detail
+            }
+            guard let reply = try? JSONDecoder().decode(Failure.self, from: result), reply.v == 1 else {
+                return .incompatible
+            }
+            switch reply.error.code {
+            case "capacity": return .capacity
+            case "io", "timeout": return .offline
+            default: return .rejected
+            }
+        case 3, 4: return .denied
+        default: return .rejected
+        }
+    }
+
     private struct Envelope<T: Decodable>: Decodable { let v: Int; let data: T }
     static func run<T: Decodable & Sendable>(_ arguments: [String]) async throws -> T {
         try await Task.detached {
@@ -85,11 +107,8 @@ enum Client {
             try process.run()
             let result = try output.fileHandleForReading.readToEnd() ?? Data()
             process.waitUntilExit()
-            switch process.terminationStatus {
-            case 0: break
-            case 7: throw ClientError.offline
-            case 3, 4: throw ClientError.denied
-            default: throw ClientError.rejected
+            guard process.terminationStatus == 0 else {
+                throw failure(status: process.terminationStatus, result: result)
             }
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
