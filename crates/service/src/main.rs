@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod brief;
 mod cli;
 mod directory;
 mod history;
@@ -15,6 +16,7 @@ mod oauth;
 mod operations;
 mod recovery;
 mod registry;
+pub(crate) mod reliability;
 #[cfg(test)]
 mod test_support;
 mod transport;
@@ -66,7 +68,7 @@ fn event(db: &Transaction<'_>, a: &Actor, kind: &str, reference: &str) -> Result
     )?;
     Ok(())
 }
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn initial_schema(tx: &Transaction<'_>) -> Result<()> {
     for schema in [
@@ -96,6 +98,12 @@ fn init(db: &mut Connection) -> Result<()> {
         tx.execute_batch(directory::SCHEMA)?;
         tx.pragma_update(None, "user_version", 2)?;
     }
+    if version < 3 {
+        tx.execute_batch(messages::MIGRATION)?;
+        tx.execute_batch(registry::MIGRATION)?;
+        reliability::migrate(&tx)?;
+        tx.pragma_update(None, "user_version", 3)?;
+    }
     tx.execute("DELETE FROM leases", [])?;
     tx.commit()?;
     Ok(())
@@ -115,9 +123,6 @@ fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Val
         history::call(tx, a, op, args)
     }
 }
-fn main() {
-    if let Err(e) = cli::run() {
-        eprintln!("HiveMind: {}", e.0);
-        std::process::exit(1)
-    }
+fn main() -> std::process::ExitCode {
+    cli::run()
 }

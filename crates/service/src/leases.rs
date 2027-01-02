@@ -1,6 +1,6 @@
 use crate::{event, field, id, number, Actor, Result};
 use hivemind_core::ResourceKey;
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 pub const SCHEMA: &str = "
@@ -94,6 +94,19 @@ fn renew(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     }
     event(db, a, "lease.renewed", lease)?;
     Ok(json!({"lease_id":lease,"remaining_ms":deadline - a.tick}))
+}
+
+// A successful retry must not imply ownership after expiry, release or restart.
+pub fn current(db: &Transaction<'_>, a: &Actor, lease: &str) -> Result<Value> {
+    let deadline = db
+        .query_row(
+            "SELECT deadline FROM leases WHERE id=? AND project=? AND session=? AND deadline>?",
+            params![lease, a.project, a.session, a.tick],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or("lease_lost")?;
+    Ok(json!({"lease_id":lease,"remaining_ms":deadline-a.tick}))
 }
 
 fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {

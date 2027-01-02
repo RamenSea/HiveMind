@@ -8,6 +8,7 @@ pub const VERSION: &str = "2025-11-25";
 impl Kind {
     fn schema(self) -> Value {
         match self {
+            Boolean => json!({"type":"boolean"}),
             Text => json!({"type":"string"}),
             Integer => json!({"type":"integer"}),
             Strings => json!({"type":"array","items":{"type":"string"}}),
@@ -16,6 +17,7 @@ impl Kind {
 
     fn accepts(self, value: &Value) -> bool {
         match self {
+            Boolean => value.is_boolean(),
             Text => value.is_string(),
             Integer => value.is_i64(),
             Strings => value
@@ -190,10 +192,11 @@ mod tests {
         for (tool, args) in [
             ("inbox", json!({"agent":"alice"})),
             ("ack_message", json!({})),
-            ("inbox", json!({"after":"1"})),
+            ("inbox", json!({"after":1})),
+            ("inbox", json!({"all":1})),
             (
                 "update_memory",
-                json!({"id":"a","expected_revision":1,"tags":[5]}),
+                json!({"id":"a","expected_revision":1,"tags":[5],"retry_key":"k"}),
             ),
         ] {
             req["params"] = json!({"name":tool,"arguments":args});

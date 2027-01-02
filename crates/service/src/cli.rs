@@ -1,182 +1,21 @@
-use crate::{
-    https, mcp,
-    operations::{Kind, Tool, TOOLS},
-    recovery, transport, Result,
-};
+mod admin;
+mod agent;
+mod discovery;
+
+use crate::{mcp, transport, Result};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use serde_json::{json, Value};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     path::PathBuf,
+    process::ExitCode,
 };
 
-const OWNER: &[Tool] = &[
-    Tool {
-        name: "projects",
-        description: "List projects and IDs",
-        required: &[],
-        fields: &[],
-    },
-    Tool {
-        name: "create_project",
-        description: "Create a new project",
-        required: &["name"],
-        fields: &[("name", Kind::Text)],
-    },
-    Tool {
-        name: "overview",
-        description: "Inspect project members, sessions, deliveries, leases and recent activity",
-        required: &["project"],
-        fields: &[("project", Kind::Text), ("query", Kind::Text)],
-    },
-    Tool {
-        name: "enroll",
-        description: "Enroll an agent or change its role",
-        required: &["project", "agent", "role"],
-        fields: &[
-            ("project", Kind::Text),
-            ("agent", Kind::Text),
-            ("role", Kind::Text),
-        ],
-    },
-    Tool {
-        name: "remove_member",
-        description: "Remove a member and revoke all its sessions in this project",
-        required: &["project", "agent"],
-        fields: &[("project", Kind::Text), ("agent", Kind::Text)],
-    },
-    Tool {
-        name: "grant",
-        description: "Issue a session into a new private file",
-        required: &["project", "agent"],
-        fields: &[("project", Kind::Text), ("agent", Kind::Text)],
-    },
-    Tool {
-        name: "revoke",
-        description: "Revoke one session and its leases",
-        required: &["project", "session"],
-        fields: &[("project", Kind::Text), ("session", Kind::Text)],
-    },
-];
-
-fn route(name: &str) -> (&'static str, &'static str) {
-    match name {
-        "projects" => ("project", "list"),
-        "create_project" => ("project", "create"),
-        "overview" => ("project", "show"),
-        "enroll" => ("member", "add"),
-        "remove_member" => ("member", "remove"),
-        "grant" => ("session", "grant"),
-        "revoke" => ("session", "revoke"),
-        "list_agents" => ("agent", "list"),
-        "set_capabilities" => ("agent", "capabilities"),
-        "send_message" => ("message", "send"),
-        "ack_message" => ("message", "ack"),
-        "inbox" => ("message", "inbox"),
-        "create_memory" => ("memory", "create"),
-        "get_memory" => ("memory", "get"),
-        "update_memory" => ("memory", "update"),
-        "archive_memory" => ("memory", "archive"),
-        "search_project_memory" => ("memory", "search"),
-        "record_project_event" => ("history", "record"),
-        "get_project_history" => ("history", "list"),
-        "get_project_context" => ("context", "show"),
-        "acquire_lease" => ("lease", "acquire"),
-        "renew_lease" => ("lease", "renew"),
-        "release_lease" => ("lease", "release"),
-        "list_leases" => ("lease", "list"),
-        _ => unreachable!("missing CLI operation: {name}"),
-    }
-}
-
-fn path(name: &'static str) -> Arg {
-    Arg::new(name)
-        .required(true)
-        .value_parser(value_parser!(PathBuf))
-}
-fn token_file() -> Arg {
-    path("token-file")
-        .long("token-file")
-        .required(false)
-        .help("Private session file (default HIVEMIND_TOKEN_FILE)")
-}
-fn option(key: &'static str, kind: Kind) -> Arg {
-    let flag = match key {
-        "tags" => "tag",
-        "sources" => "source",
-        "event_ids" => "event-id",
-        "capabilities" => "capability",
-        "recipient" => "to",
-        _ => key,
-    };
-    let arg = Arg::new(key)
-        .long(flag.replace('_', "-"))
-        .value_name(flag.to_ascii_uppercase());
-    match kind {
-        Kind::Integer => {
-            let arg = arg.value_parser(value_parser!(i64));
-            match key {
-                "ttl_ms" => arg.help("Lease duration in milliseconds (1 to 3600000)"),
-                "review_at" => arg.help("Review timestamp in Unix milliseconds"),
-                "expected_revision" => {
-                    arg.help("Current revision, required to prevent stale writes")
-                }
-                "revision" => arg.help("Read an earlier revision by number"),
-                "limit" => arg.help("Maximum entries in this page"),
-                "after" => arg.help("Sequence cursor returned in next"),
-                "before" => arg.help("Memory cursor returned in next_before"),
-                _ => arg,
-            }
-        }
-        Kind::Strings => arg
-            .action(ArgAction::Append)
-            .help("Repeat for multiple values. Pass an empty string to clear"),
-        Kind::Text => match key {
-            "body" | "summary" => arg.help("Use - to read UTF-8 from stdin"),
-            "project" => arg.help("Project ID from project list"),
-            "retry_key" => {
-                arg.help("Stable key for this operation. Reuse only for identical retries")
-            }
-            "category" => {
-                arg.help("decision, convention, preference, fact, task_context, handoff or lesson")
-            }
-            "role" => arg
-                .value_parser(["coordinator", "member"])
-                .help("Membership role"),
-            "recipient" => arg.help("Agent name in this project"),
-            "agent" => arg.help("Agent name"),
-            "name" => arg.help("Project or resource name"),
-            "namespace" => arg.help("Resource namespace within the project"),
-            "capability" => arg.help("Exact, case-sensitive capability label"),
-            "correlation_id" => arg.help("Optional reference shared by related messages"),
-            "query" => arg.help("Search active memories by text"),
-            "kind" => arg.help("Event kind. Record decision, milestone, handoff or activity"),
-            "tag" => arg.help("Find memories with this tag"),
-            "title" => arg.help("Memory title"),
-            "lease_id" => arg.help("Acquisition ID from lease acquire"),
-            "session" => arg.help("Session ID from project show"),
-            "after" => arg.help("Lease cursor returned in next"),
-            "id" => arg.help("Message or memory ID"),
-            "superseded_by" => arg.help("ID of the replacement memory"),
-            _ => arg,
-        },
-    }
-}
-
 fn command() -> Command {
-    let intro = "HIVEMIND_HOME selects the state directory (default ~/.hivemind).
-Agent commands use HIVEMIND_TOKEN_FILE or --token-file.
-
-Run hivemind serve in one terminal. In a second terminal, use the project ID
-returned by the first command in place of ID.
-
-  hivemind project create --name Demo
-  hivemind member add --project ID --agent alice --role member
-  hivemind session grant --project ID --agent alice --out ~/.hivemind/alice
-  hivemind message inbox --token-file ~/.hivemind/alice";
-    let mut app = Command::new("hivemind")
+    let cmd = Command::new("hm")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Coordinate local agents, projects and shared resources")
+        .about("Coordinate local agents in a HiveMind project")
+        .disable_help_subcommand(true)
         .subcommand_required(true)
         .arg_required_else_help(true)
         .arg(
@@ -184,231 +23,67 @@ returned by the first command in place of ID.
                 .long("json")
                 .global(true)
                 .action(ArgAction::SetTrue)
-                .help("Print command results as JSON"),
+                .help("Emit a versioned JSON result or error"),
         )
-        .after_help(intro)
+        .arg(
+            Arg::new("token-file")
+                .long("token-file")
+                .value_parser(value_parser!(PathBuf))
+                .global(true)
+                .help("Private agent session file (default HIVEMIND_TOKEN_FILE)"),
+        )
+        .subcommand(Command::new("whoami").about("Verify the selected agent session and project"))
+        .after_help(
+            "Start with hm brief to review pending messages and recent decisions.
+Search offline with hm help --search WORDS.
+Set HIVEMIND_HOME to select a private state directory.",
+        );
+    agent::commands(cmd)
         .subcommand(
-            Command::new("serve").about("Run the foreground daemon on its private Unix socket"),
+            Command::new("mcp")
+                .about("Connect a restricted MCP client")
+                .subcommand_required(true)
+                .subcommand(
+                    Command::new("serve").about("Run a session-scoped MCP adapter on stdio"),
+                ),
         )
-        .subcommand(Command::new("status").about("Check the local daemon using owner credentials"))
-        .subcommand(
-            Command::new("whoami")
-                .about("Show the authenticated agent, role, session and project")
-                .arg(token_file()),
-        )
+        .subcommand(admin::command())
         .subcommand(
             Command::new("completions")
-                .about("Generate a shell completion script")
+                .about("Generate shell completions")
                 .arg(
                     Arg::new("shell")
                         .required(true)
                         .value_parser(value_parser!(clap_complete::Shell)),
                 ),
-        );
-    for (group, about) in [
-        ("project", "Create, list and inspect projects (owner)"),
-        ("member", "Manage project membership (owner)"),
-        ("session", "Issue or revoke credentials (owner)"),
-        ("agent", "Find teammates and advertise capabilities"),
-        ("message", "Send, receive and acknowledge durable messages"),
-        ("memory", "Curate and search revisioned project knowledge"),
-        ("history", "Record and query project events"),
-        ("context", "Retrieve a compact project brief"),
-        ("lease", "Coordinate exclusive access to resources"),
-    ] {
-        let mut cmd = Command::new(group)
-            .about(about)
-            .subcommand_required(true)
-            .arg_required_else_help(true);
-        for (tools, owner) in [(OWNER, true), (TOOLS, false)] {
-            for tool in tools {
-                let (parent, verb) = route(tool.name);
-                if group != parent {
-                    continue;
-                }
-                let mut action = Command::new(verb).about(tool.description);
-                for &(key, kind) in tool.fields {
-                    action = action.arg(option(key, kind).required(tool.required.contains(&key)));
-                }
-                if !owner {
-                    action = action.arg(token_file())
-                }
-                if tool.name == "update_memory" {
-                    action = action.arg(
-                        Arg::new("clear-review-at")
-                            .long("clear-review-at")
-                            .action(ArgAction::SetTrue)
-                            .conflicts_with("review_at")
-                            .help("Remove the scheduled review date"),
-                    )
-                }
-                if tool.name == "grant" {
-                    action = action.arg(
-                        path("out")
-                            .long("out")
-                            .help("New token file. Existing paths are never overwritten"),
-                    )
-                }
-                if matches!(tool.name, "revoke" | "remove_member") {
-                    action = action.arg(
-                        Arg::new("yes")
-                            .long("yes")
-                            .required(true)
-                            .action(ArgAction::SetTrue)
-                            .help("Confirm revocation"),
-                    )
-                }
-                cmd = cmd.subcommand(action);
-            }
-        }
-        app = app.subcommand(cmd);
-    }
-    app.subcommand(hivemind_db::command("db"))
-        .subcommand(
-            Command::new("backup")
-                .about("Export a snapshot to a new private directory")
-                .arg(path("directory")),
         )
-        .subcommand(
-            Command::new("restore")
-                .about("Restore a trusted snapshot into a new HIVEMIND_HOME")
-                .arg(path("directory")),
-        )
-        .subcommand(
-            Command::new("mcp")
-                .about("Run the MCP stdio adapter")
-                .arg(token_file()),
-        )
-        .subcommand(
-            Command::new("https")
-                .about("Run the loopback OAuth MCP gateway for this session")
-                .arg(token_file())
-                .args(["port", "callback-port", "cert", "key", "approval-file"].map(path)),
-        )
-        .subcommand(
-            Command::new("owner")
-                .about("Run an owner operation with JSON on stdin")
-                .arg(Arg::new("operation").required(true)),
-        )
-        .subcommand(
-            Command::new("call")
-                .about("Run an agent operation with JSON on stdin")
-                .arg(Arg::new("operation").required(true))
-                .arg(token_file()),
-        )
-        .subcommand(
-            Command::new("grant")
-                .about("Issue a session from JSON on stdin")
-                .arg(path("out")),
-        )
+        .subcommand(discovery::command())
 }
 
-fn stdin() -> Result<String> {
-    let mut data = Vec::new();
-    io::stdin()
-        .take(transport::REQUEST as u64 + 1)
-        .read_to_end(&mut data)?;
-    if data.len() > transport::REQUEST {
-        return Err("too_large".into());
+fn session(opts: &ArgMatches) -> Result<String> {
+    let file = opts.get_one::<PathBuf>("token-file");
+    if file.is_none() && std::env::var_os("HIVEMIND_TOKEN_FILE").is_none() {
+        return Err("unauthenticated".into());
     }
-    String::from_utf8(data).map_err(|_| "invalid".into())
+    transport::agent_token(file)
 }
 
-fn parameters(tool: &Tool, opts: &ArgMatches) -> Result<Value> {
-    let mut args = json!({});
-    for &(key, kind) in tool.fields {
-        if !opts.contains_id(key) {
-            continue;
-        }
-        args[key] = match kind {
-            Kind::Text => {
-                let s = opts.get_one::<String>(key).unwrap();
-                if matches!(key, "body" | "summary") && s == "-" {
-                    Value::String(stdin()?)
-                } else {
-                    json!(s)
-                }
-            }
-            Kind::Integer => json!(opts.get_one::<i64>(key)),
-            Kind::Strings => {
-                let values = opts
-                    .get_many::<String>(key)
-                    .unwrap()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                if values == [""] {
-                    json!([])
-                } else {
-                    json!(values)
-                }
-            }
-        };
-    }
-    if tool.name == "update_memory" && opts.get_flag("clear-review-at") {
-        args["review_at"] = Value::Null;
-    }
-    Ok(args)
-}
-
-fn agent(opts: &ArgMatches) -> Result<String> {
-    transport::agent_token(opts.get_one("token-file"))
-}
-
-fn invoke(op: &str, opts: &ArgMatches, args: Value, owner: bool) -> Result<Value> {
-    let token = if owner {
-        transport::owner_token()?
-    } else {
-        agent(opts)?
-    };
-    if op == "grant" {
-        let file = opts.get_one::<PathBuf>("out").ok_or("usage")?;
-        return transport::grant(&token, args, file);
-    }
-    transport::request(&token, op, args)
-}
-
-fn execute(cmd: &str, opts: &ArgMatches) -> Result<Value> {
+fn execute(args: &ArgMatches) -> Result<Option<Value>> {
+    let (cmd, opts) = args.subcommand().ok_or("usage")?;
     match cmd {
-        "status" => {
-            let projects = transport::request(&transport::owner_token()?, "projects", json!({}))?;
-            Ok(
-                json!({"daemon":"online","projects":projects.as_array().ok_or("invalid")?.len(),"home":transport::home()?.to_string_lossy()}),
-            )
+        "mcp" | "completions" if args.get_flag("json") => Err("interactive_command".into()),
+        "completions" => {
+            let shell = *opts
+                .get_one::<clap_complete::Shell>("shell")
+                .ok_or("usage")?;
+            clap_complete::generate(shell, &mut command(), "hm", &mut io::stdout().lock());
+            Ok(None)
         }
-        "whoami" => transport::request(&agent(opts)?, "session_status", json!({})),
-        "owner" | "call" | "grant" => {
-            let op = if cmd == "grant" {
-                "grant"
-            } else {
-                opts.get_one::<String>("operation").ok_or("usage")?
-            };
-            if cmd != "grant" && op == "grant" {
-                return Err("usage".into());
-            }
-            let args = serde_json::from_str(&stdin()?).map_err(|_| "invalid")?;
-            invoke(op, opts, args, cmd != "call")
-        }
-        "restore" | "backup" => {
-            let home = transport::home()?;
-            let backup = opts.get_one::<PathBuf>("directory").unwrap();
-            let (source, dest) = if cmd == "restore" {
-                (backup, &home)
-            } else {
-                (&home, backup)
-            };
-            transport::private(source, true)?;
-            recovery::copy_store(source, dest, cmd == "restore")?;
-            Ok(json!({"directory":dest.to_string_lossy()}))
-        }
-        _ => {
-            let (verb, fields) = opts.subcommand().ok_or("usage")?;
-            for (tools, owner) in [(OWNER, true), (TOOLS, false)] {
-                if let Some(tool) = tools.iter().find(|t| route(t.name) == (cmd, verb)) {
-                    return invoke(tool.name, fields, parameters(tool, fields)?, owner);
-                }
-            }
-            Err("usage".into())
-        }
+        "mcp" => mcp::run(&session(opts)?).map(|_| None),
+        "admin" => admin::execute(opts),
+        "help" => discovery::execute(opts),
+        "whoami" => transport::request(&session(opts)?, "session_status", json!({})).map(Some),
+        _ => agent::execute(cmd, opts).map(Some),
     }
 }
 
@@ -443,66 +118,139 @@ fn render(value: &Value, indent: usize, out: &mut impl Write) -> io::Result<()> 
     }
 }
 
-pub fn run() -> Result<()> {
-    let args = command().get_matches();
-    let (cmd, opts) = args.subcommand().ok_or("usage")?;
-    let json = args.get_flag("json");
-    let result = match cmd {
-        "completions" => {
-            let shell = *opts
-                .get_one::<clap_complete::Shell>("shell")
-                .ok_or("usage")?;
-            clap_complete::generate(shell, &mut command(), "hivemind", &mut io::stdout().lock());
-            return Ok(());
-        }
-        "serve" => return transport::serve(&transport::home()?),
-        "mcp" => return mcp::run(&agent(opts)?),
-        "https" => {
-            let argv = ["port", "callback-port", "cert", "key", "approval-file"].map(|key| {
-                opts.get_one::<PathBuf>(key)
-                    .unwrap()
-                    .clone()
-                    .into_os_string()
-            });
-            return https::run(agent(opts)?, argv.into());
-        }
-        "db" => {
-            if json && opts.subcommand_name() == Some("connect") {
-                return Err("interactive_command".into());
+fn failure(code: &str) -> (u8, bool, &'static str) {
+    match code {
+        "invalid_cursor" => (2,false,"Restart without the cursor, then keep the same identity and filters on subsequent pages."),
+        "usage" | "invalid" | "too_large" | "unknown_operation" => (
+            2,
+            false,
+            "Check the command's --help and any supplied cursor or input.",
+        ),
+        "interactive_command" => (
+            2,
+            false,
+            "Omit --json for commands that own the terminal or protocol stream.",
+        ),
+        "cleanup_failed" => (7, false, "Check hm admin session list PROJECT and revoke any leftover launch session."),
+        "child_failed" => (8, false, "The launched program failed. Check its output before retrying."),
+        "home" => (2, false, "Use an absolute HIVEMIND_HOME path."),
+        "unauthenticated" => (3, false, "Supply --token-file or set HIVEMIND_TOKEN_FILE."),
+        "denied" => (
+            4,
+            false,
+            "Check permissions, project membership and session validity.",
+        ),
+        "not_found" => (5, false, "Check the identifier in this project."),
+        "conflict" => (
+            6,
+            false,
+            "Inspect the current revision and check the key was only used for identical requests.",
+        ),
+        "lease_lost" => (
+            6,
+            false,
+            "Stop protected work and reacquire the lease with a fresh key.",
+        ),
+        "busy" | "capacity" => (
+            7,
+            true,
+            "Wait before retrying with the same request and key.",
+        ),
+        "timeout" | "io" => (
+            7,
+            false,
+            "Check paths, permissions and daemon availability. Verify any effects before retrying.",
+        ),
+        _ => (8, false, "Check the local service using hm admin doctor."),
+    }
+}
+
+fn render_brief(value: &Value, out: &mut impl Write) -> io::Result<()> {
+    let text = |k: &str| value[k].as_str().unwrap_or_default().escape_debug();
+    writeln!(
+        out,
+        "{} ({}) in project {}",
+        text("agent"),
+        text("role"),
+        text("project")
+    )?;
+    writeln!(out, "Session  {}", text("session"))?;
+    writeln!(out, "Pending  {}", value["pending"])?;
+    for key in ["messages", "memories", "leases", "events"] {
+        if let Some(rows) = value[key].as_array().filter(|r| !r.is_empty()) {
+            writeln!(out, "\n{key}")?;
+            for item in rows {
+                render(item, 2, out)?;
             }
-            match hivemind_db::execute(opts) {
-                Ok(Value::Null) => json!({"ok":true}),
-                Ok(data) => data,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Err("database".into());
-                }
-            }
         }
-        _ => execute(cmd, opts).inspect_err(|err| {
-            if !matches!(cmd, "owner" | "grant" | "call") && !json {
-                hint(cmd, err.0);
-            }
-        })?,
-    };
-    let mut stdout = io::stdout().lock();
-    if json || matches!(cmd, "owner" | "call" | "grant") {
-        writeln!(stdout, "{result}")?;
-    } else if !matches!(cmd, "backup" | "restore") {
-        render(&result, 0, &mut stdout)?;
+    }
+    writeln!(out, "\nActivity watermark  {}", text("watermark"))?;
+    if value["truncated"] == true {
+        writeln!(
+            out,
+            "More available via hm inbox, hm memory find, hm lease list or hm activity."
+        )?;
+    }
+    if let Some(id) = value["messages"][0]["id"]
+        .as_str()
+        .and_then(|v| uuid::Uuid::parse_str(v).ok())
+    {
+        writeln!(out, "Next  hm read {id}")?;
     }
     Ok(())
 }
 
-fn hint(cmd: &str, code: &str) {
-    let message=match code{
-        "io" if cmd=="session" => "Check the daemon and file paths. Grants need a new output path.",
-        "io" if matches!(cmd,"backup"|"restore")=> "Check the source and use a new destination directory.",
-        "io" => "Check HIVEMIND_HOME, the credential file and whether hivemind serve is running.",
-        "denied"=>"Check membership and credential permissions. Agent commands need --token-file or HIVEMIND_TOKEN_FILE.",
-        "conflict"=>"Check the expected revision or whether a retry key was reused for different input.",
-        "not_found"=>"Check that the ID or recipient exists in this project.",
-        _=>return,
+fn finish(result: Result<Option<Value>>, json: bool, out: &mut impl Write) -> io::Result<ExitCode> {
+    match result {
+        Ok(data) => {
+            if let Some(value) = data {
+                if json {
+                    writeln!(out, "{}", json!({"v":1,"ok":true,"data":value}))?
+                } else {
+                    render(&value, 0, out)?
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            let (status, retryable, hint) = failure(e.0);
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"v":1,"ok":false,"error":{"code":e.0,"retryable":retryable,"hint":hint}})
+                )?
+            } else {
+                eprintln!("hm: {}\n{hint}", e.0)
+            }
+            Ok(ExitCode::from(status))
+        }
+    }
+}
+
+pub fn run() -> ExitCode {
+    let argv = std::env::args_os().collect::<Vec<_>>();
+    // Clap has no ArgMatches on a parse error. Ignore the launched program's argv.
+    let mut json = argv
+        .iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let result = match command().try_get_matches_from(argv) {
+        Ok(args) => {
+            json = args.get_flag("json");
+            match execute(&args) {
+                Ok(Some(data)) if !json && args.subcommand_name() == Some("brief") => {
+                    render_brief(&data, &mut io::stdout().lock())
+                        .map(|_| None)
+                        .map_err(Into::into)
+                }
+                other => other,
+            }
+        }
+        Err(err) if !json => err.exit(),
+        Err(err) if !err.use_stderr() => Ok(Some(json!({"text":err.to_string()}))),
+        Err(_) => Err("usage".into()),
     };
-    eprintln!("{message}");
+    finish(result, json, &mut io::stdout().lock()).unwrap_or(ExitCode::from(8))
 }

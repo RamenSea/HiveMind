@@ -3,6 +3,17 @@ pub const SCHEMA:&str="
 CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL);
 CREATE TABLE members(project TEXT REFERENCES projects(id),agent TEXT,role TEXT NOT NULL,PRIMARY KEY(project,agent));
 CREATE TABLE sessions(id TEXT PRIMARY KEY,project TEXT,agent TEXT,digest BLOB UNIQUE,FOREIGN KEY(project,agent) REFERENCES members(project,agent) ON DELETE CASCADE);";
+pub const MIGRATION: &str = "
+CREATE TABLE temporary_sessions(
+    session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+);";
+
+pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    tx.execute("DELETE FROM sessions WHERE id IN (SELECT session FROM temporary_sessions WHERE expires<=?)",[now])?;
+    Ok(())
+}
+
 pub fn actor(tx: &Transaction<'_>, token: &str, now: i64, tick: i64) -> Result<Actor> {
     tx.query_row("SELECT project,agent,id,role FROM sessions JOIN members USING(project,agent) WHERE digest=?",[digest(token)],|r|Ok(Actor{project:r.get(0)?,agent:r.get(1)?,session:r.get(2)?,role:r.get(3)?,now,tick})).optional()?.ok_or("denied".into())
 }
@@ -133,6 +144,12 @@ pub fn admin(tx: &Transaction<'_>, op: &str, args: &Value, now: i64, tick: i64) 
                 "INSERT INTO sessions VALUES(?,?,?,?)",
                 params![session, p, agent, digest(&token)],
             )?;
+            if args["temporary"] == true {
+                tx.execute(
+                    "INSERT INTO temporary_sessions VALUES(?,?)",
+                    params![session, now + 86_400_000],
+                )?;
+            }
             (json!({"session":session,"token":token}), session)
         }
         "revoke" => {
@@ -169,6 +186,38 @@ pub fn admin(tx: &Transaction<'_>, op: &str, args: &Value, now: i64, tick: i64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_launch_cascades_while_other_sessions_remain() {
+        let mut w = test_support::World::new();
+        let tx = w.db.transaction().unwrap();
+        let grant = admin(
+            &tx,
+            "grant",
+            &json!({"project":"p","agent":"alice","temporary":true}),
+            0,
+            0,
+        )
+        .unwrap();
+        let token = grant["token"].as_str().unwrap();
+        let launched = actor(&tx, token, 0, 0).unwrap();
+        leases::call(
+            &tx,
+            &launched,
+            "acquire_lease",
+            &json!({"namespace":"ci","name":"agent","ttl_ms":100}),
+        )
+        .unwrap();
+        expire(&tx, 86_399_999).unwrap();
+        assert!(actor(&tx, token, 86_399_999, 0).is_ok());
+        expire(&tx, 86_400_000).unwrap();
+        assert!(actor(&tx, token, 86_400_000, 0).is_err());
+        let permanent = actor(&tx, "alice", 86_400_000, 0).unwrap();
+        assert_eq!(
+            leases::call(&tx, &permanent, "list_leases", &json!({})).unwrap()["leases"],
+            json!([])
+        );
+    }
 
     #[test]
     fn large_escaped_activity_keeps_owner_controls_available() {

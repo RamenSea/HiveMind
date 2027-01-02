@@ -21,31 +21,90 @@ CREATE INDEX pending_messages ON messages(project, recipient, seq) WHERE acknowl
 CREATE INDEX recent_messages ON messages(project, created, id);
 ";
 
-pub const OPS: &[&str] = &["send_message", "inbox", "ack_message"];
+pub const MIGRATION: &str = "
+ALTER TABLE messages ADD COLUMN reply_to TEXT REFERENCES messages(id);
+ALTER TABLE messages ADD COLUMN memory_ref TEXT;
+";
+
+pub const OPS: &[&str] = &[
+    "read_message",
+    "reply_message",
+    "send_message",
+    "inbox",
+    "ack_message",
+];
 
 pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Value> {
     match op {
-        "send_message" => send(db, a, args),
+        "read_message" => read(db, a, field(args, "id", 128)?),
+        "send_message" | "reply_message" => send(db, a, args, op == "reply_message"),
         "inbox" => inbox(db, a, args),
         "ack_message" => acknowledge(db, a, field(args, "id", 128)?),
         _ => Err("invalid".into()),
     }
 }
 
-fn send(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
-    let recipient = field(args, "recipient", 128)?;
+fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "seq":row.get::<_,i64>("seq")?,
+        "id":row.get::<_,String>("id")?,
+        "sender":row.get::<_,String>("sender")?,
+        "body":row.get::<_,String>("body")?,
+        "correlation_id":row.get::<_,Option<String>>("correlation")?,
+        "created":row.get::<_,i64>("created")?,
+        "acknowledged":row.get::<_,Option<i64>>("acknowledged")?,
+        "reply_to":row.get::<_,Option<String>>("reply_to")?,
+        "ref":row.get::<_,Option<String>>("memory_ref")?
+    }))
+}
+
+fn read(db: &Transaction<'_>, a: &Actor, id: &str) -> Result<Value> {
+    db.query_row(
+        "SELECT * FROM messages WHERE project=? AND recipient=? AND id=?",
+        params![a.project, a.agent, id],
+        decode,
+    )
+    .optional()?
+    .ok_or("not_found".into())
+}
+
+fn send(db: &Transaction<'_>, a: &Actor, args: &Value, reply: bool) -> Result<Value> {
     let body = field(args, "body", 4096)?;
-    let retry = field(args, "retry_key", 128)?;
-    let correlation = args
-        .get("correlation_id")
-        .map(|_| field(args, "correlation_id", 128))
+    let key = field(args, "retry_key", 128)?;
+    let reference = args
+        .get("ref")
+        .map(|_| field(args, "ref", 96))
         .transpose()?;
+    let parent;
+    let (recipient, correlation, reply_to, retry) = if reply {
+        if args.get("recipient").is_some() || args.get("correlation_id").is_some() {
+            return Err("invalid".into());
+        }
+        let id = field(args, "id", 128)?;
+        parent = read(db, a, id)?;
+        // A raw send key cannot contain NUL, including keys predating replies.
+        (
+            field(&parent, "sender", 128)?,
+            Some(parent["correlation_id"].as_str().unwrap_or(id)),
+            Some(id),
+            format!("\0{key}"),
+        )
+    } else {
+        (
+            field(args, "recipient", 128)?,
+            args.get("correlation_id")
+                .map(|_| field(args, "correlation_id", 128))
+                .transpose()?,
+            None,
+            key.to_owned(),
+        )
+    };
 
     let prior = db
         .query_row(
-            "SELECT id, recipient=?4 AND body=?5 AND correlation IS ?6
+            "SELECT id, recipient=?4 AND body=?5 AND correlation IS ?6 AND reply_to IS ?7 AND memory_ref IS ?8
          FROM messages WHERE project=?1 AND sender=?2 AND retry=?3",
-            params![a.project, a.agent, retry, recipient, body, correlation],
+            params![a.project, a.agent, retry, recipient, body, correlation,reply_to,reference],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
@@ -57,12 +116,26 @@ fn send(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
         };
     }
 
+    if let Some(reference) = reference {
+        let (memory, rev) = reference.split_once('@').ok_or("invalid")?;
+        let revision = rev.parse::<i64>().map_err(|_| "invalid")?;
+        if revision < 1 || revision.to_string() != rev {
+            return Err("invalid".into());
+        }
+        crate::memory::call(
+            db,
+            a,
+            "get_memory",
+            &json!({"id":memory,"revision":revision}),
+        )?;
+    }
+
     let message = id();
     let inserted = db.execute(
-        "INSERT INTO messages(project,recipient,seq,id,sender,retry,correlation,body,created)
+        "INSERT INTO messages(project,recipient,seq,id,sender,retry,correlation,body,created,reply_to,memory_ref)
          SELECT ?1,?2,(SELECT coalesce(max(seq),0)+1 FROM messages WHERE project=?1 AND recipient=?2),
-                ?3,?4,?5,?6,?7,?8 FROM members WHERE project=?1 AND agent=?2",
-        params![a.project,recipient,message,a.agent,retry,correlation,body,a.now],
+                ?3,?4,?5,?6,?7,?8,?9,?10 FROM members WHERE project=?1 AND agent=?2",
+        params![a.project,recipient,message,a.agent,retry,correlation,body,a.now,reply_to,reference],
     )?;
     if inserted == 0 {
         return Err("not_found".into());
@@ -85,25 +158,24 @@ fn inbox(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     if after < 0 || !(1..=8).contains(&limit) {
         return Err("invalid".into());
     }
-    let mut query = db.prepare(
-        "SELECT seq,id,sender,body,correlation,created FROM messages
-         WHERE project=?1 AND recipient=?2 AND seq>?3 AND acknowledged IS NULL
-         ORDER BY seq LIMIT ?4",
-    )?;
-    let mut rows = query.query(params![a.project, a.agent, after, limit])?;
-    let mut messages = Vec::new();
-    let mut next = after;
-    while let Some(row) = rows.next()? {
-        next = row.get(0)?;
-        messages.push(json!({
-            "seq":next,
-            "id":row.get::<_,String>(1)?,
-            "sender":row.get::<_,String>(2)?,
-            "body":row.get::<_,String>(3)?,
-            "correlation_id":row.get::<_,Option<String>>(4)?,
-            "created":row.get::<_,i64>(5)?
-        }));
-    }
+    let all = args
+        .get("all")
+        .map(|v| v.as_bool().ok_or("invalid"))
+        .transpose()?
+        .unwrap_or(false);
+    // Keep the pending-only predicate visible to SQLite's partial index.
+    let filter = if all { "" } else { "AND acknowledged IS NULL" };
+    let mut query = db.prepare(&format!(
+        "SELECT * FROM messages WHERE project=?1 AND recipient=?2 AND seq>?3
+          {filter} ORDER BY seq LIMIT ?4"
+    ))?;
+    let messages = query
+        .query_map(params![a.project, a.agent, after, limit], decode)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = messages
+        .last()
+        .map(|m| m["seq"].clone())
+        .unwrap_or(json!(after));
     Ok(json!({"messages":messages,"next":next}))
 }
 
@@ -242,5 +314,77 @@ mod tests {
             .unwrap();
         assert_eq!(second["messages"][0]["body"], "2");
         assert!(w.run("bob", "inbox", json!({"limit":-1})).is_err());
+    }
+
+    #[test]
+    fn only_the_recipient_can_read_and_reply_even_after_acknowledging() {
+        let mut w = World::new();
+        let send = json!({"recipient":"bob","retry_key":"x","body":"review"});
+        let msg = w.run("alice", "send_message", send).unwrap();
+        let reply = json!({"id":msg["id"],"retry_key":"x","body":"ok"});
+        for session in ["alice", "other"] {
+            assert!(w.run(session, "read_message", msg.clone()).is_err());
+            assert!(w.run(session, "reply_message", reply.clone()).is_err());
+        }
+        w.run("bob", "ack_message", msg.clone()).unwrap();
+        let read = w.run("bob", "read_message", msg.clone()).unwrap();
+        assert!(read["acknowledged"].is_number());
+        assert_eq!(
+            w.run("bob", "inbox", json!({"all":true})).unwrap()["messages"][0],
+            read
+        );
+        let receipt = w.run("bob", "reply_message", reply.clone()).unwrap();
+        assert_eq!(
+            receipt,
+            w.run("bob", "reply_message", reply.clone()).unwrap()
+        );
+        let response = w.run("alice2", "read_message", receipt).unwrap();
+        assert_eq!(response["reply_to"], msg["id"]);
+        assert_eq!(response["correlation_id"], msg["id"]);
+        let next = w
+            .run(
+                "alice",
+                "reply_message",
+                json!({"id":response["id"],"retry_key":"x","body":"great"}),
+            )
+            .unwrap();
+        assert_eq!(
+            w.run("bob", "read_message", next.clone()).unwrap()["correlation_id"],
+            msg["id"]
+        );
+        let mut changed = reply;
+        changed["id"] = next["id"].clone();
+        assert!(w.run("bob", "reply_message", changed).is_err());
+    }
+    #[test]
+    fn retry_keys_bind_exact_project_memory_revisions() {
+        let mut w = World::new();
+        let memory = w
+            .run(
+                "alice",
+                "create_memory",
+                json!({"category":"decision","title":"Parser","body":"retained"}),
+            )
+            .unwrap();
+        let id = memory["id"].as_str().unwrap();
+        let mut send =
+            json!({"recipient":"alice","retry_key":"x","body":"review","ref":format!("{id}@1")});
+        assert!(w.run("other", "send_message", send.clone()).is_err());
+        let receipt = w.run("alice", "send_message", send.clone()).unwrap();
+        w.run(
+            "alice",
+            "update_memory",
+            json!({"id":id,"expected_revision":1,"title":"Changed"}),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt,
+            w.run("alice2", "send_message", send.clone()).unwrap()
+        );
+        send["ref"] = json!(format!("{id}@2"));
+        assert!(w.run("alice", "send_message", send.clone()).is_err());
+        send["retry_key"] = json!("y");
+        send["ref"] = json!(format!("{id}@3"));
+        assert!(w.run("alice", "send_message", send).is_err());
     }
 }

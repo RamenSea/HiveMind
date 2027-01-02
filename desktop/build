@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --locked -p hivemind -p hivemind-db
+cargo build --locked -p hivemind
 app="${CARGO_TARGET_DIR:-target}/debug/HiveMind.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin"
-cp "${CARGO_TARGET_DIR:-target}/debug/hivemind" "$bin/hivemind-cli"
-cp "${CARGO_TARGET_DIR:-target}/debug/hivemind-db" "$bin/"
+cp "${CARGO_TARGET_DIR:-target}/debug/hm" "$bin/"
+rm -f "$bin/hivemind-cli" "$bin/hivemind-db"
 cp desktop/Info.plist "$app/Contents/"
 MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library desktop/Client.swift desktop/HiveMind.swift -o "$bin/HiveMind"
 printf '%s\n' "$app"

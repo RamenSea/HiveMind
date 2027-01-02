@@ -4,7 +4,7 @@ This local SwiftUI client requires macOS 14 or later, Xcode with Swift 6 and the
 
 ```sh
 desktop/build
-target/debug/hivemind serve
+target/debug/hm admin service start
 ```
 
 In another terminal, launch the app with `open target/debug/HiveMind.app`. For a custom `HIVEMIND_HOME`, run `target/debug/HiveMind.app/Contents/MacOS/HiveMind` from a shell with the same absolute directory configured as the daemon. A custom `CARGO_TARGET_DIR` replaces `target` in these paths. Rebuild after changing the service because the app bundles a matching CLI. The development build stays in the build directory. Closing the window leaves the daemon running.

@@ -94,6 +94,7 @@ pub fn request(token: &str, op: &str, args: Value) -> Result<Value> {
             "not_found" => "not_found",
             "conflict" => "conflict",
             "invalid" => "invalid",
+            "invalid_cursor" => "invalid_cursor",
             "too_large" => "too_large",
             "lease_lost" => "lease_lost",
             "busy" => "busy",
@@ -131,11 +132,12 @@ fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
         .map_err(|_| "clock")?
         .as_millis() as i64;
     let tick = elapsed().as_millis() as i64;
+    registry::expire(&tx, now)?;
     let result = if digest(token) == owner {
         registry::admin(&tx, op, args, now, tick)?
     } else {
         let a = registry::actor(&tx, token, now, tick)?;
-        domain(&tx, &a, op, args)?
+        reliability::call(&tx, &a, op, args)?
     };
     let reply = json!({"result":result}).to_string();
     if reply.len() >= RESPONSE {

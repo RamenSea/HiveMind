@@ -137,6 +137,13 @@ fn search(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     Ok(json!({"items":items,"next_before":null}))
 }
 
+pub fn authorize_edit(a: &Actor, record: &Value) -> Result<()> {
+    if record["author"] != a.agent && a.role != "coordinator" {
+        return Err("denied".into());
+    }
+    Ok(())
+}
+
 pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Value> {
     if op == "search_project_memory" {
         return search(db, a, args);
@@ -179,9 +186,7 @@ pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
         let key = field(args, "id", 64)?;
         let expected = number(args, "expected_revision")?;
         let (search_id, mut record) = load(db, a, key, None)?;
-        if record["author"] != a.agent && a.role != "coordinator" {
-            return Err("denied".into());
-        }
+        authorize_edit(a, &record)?;
         if record["revision"] != expected || record["status"] != "active" {
             return Err("conflict".into());
         }

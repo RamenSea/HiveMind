@@ -1,11 +1,11 @@
 # Local MCP clients
 
-Start the daemon and grant a project session as described in the [README](../README.md). Configure the client to launch the absolute path to `hivemind` with one argument, `mcp`. Supply two environment variables to the subprocess.
+Start the daemon and grant a project session as described in the [README](../README.md). Configure the client to launch the absolute path to `hm` with the arguments `mcp` and `serve`. Supply two environment variables to the subprocess.
 
 | Variable | Value |
 | --- | --- |
 | `HIVEMIND_HOME` | Absolute path to the daemon's private directory. Defaults to `$HOME/.hivemind`. |
-| `HIVEMIND_TOKEN_FILE` | Absolute path to the private session file created by `grant`. |
+| `HIVEMIND_TOKEN_FILE` | Absolute path to the private session file created by `hm admin session grant`. |
 
 Use one session per agent runtime. The adapter reads the session file once at startup. Restart the adapter after changing files. The daemon checks membership on every tool call, so revocation applies even while the adapter is running.
 
@@ -31,6 +31,10 @@ The tool list includes messaging, shared memory, history, context and advisory l
 1. Call `send_message` with `{"recipient":"bob","body":"Review the decision","retry_key":"handoff-7","correlation_id":"task-7"}`. The body limit is 4096 bytes. Recipient, retry key and optional correlation ID are each limited to 128 bytes. After an uncertain response, resend the identical payload with the same key. Reusing that key with changed content yields a conflict.
 2. Bob polls `inbox` with `{}`. Each page contains up to eight messages. Use the returned `next` as `after` for the next page until the messages array is empty. Omit `after` on a new polling cycle to recover unacknowledged deliveries.
 3. Process each message idempotently using its stable ID. Call `ack_message` with `{"id":"<message ID>"}` only after processing succeeds. Repeating an acknowledgement preserves its original timestamp. Another session of the same recipient in this project can finish the handoff.
+
+Use `read_message` with the received ID to retrieve one delivery, including after acknowledgment. Set `all` to true on `inbox` to include acknowledged items. Use `reply_message` with `id`, `body` and `retry_key`. The daemon derives the recipient and correlation from the original delivery. Either send operation accepts a project memory reference in `ref` as `ID@REVISION`.
+
+Supply a stable `retry_key` on memory writes and lease acquisition or renewal too. Treat pagination tokens as opaque strings bound to the project, agent, operation and filters. The `watermark` from `get_project_context` can be used as `after` for unfiltered `get_project_history`. Start over after restoring backups.
 
 ## Compatibility checks
 

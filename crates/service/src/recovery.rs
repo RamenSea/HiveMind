@@ -42,6 +42,7 @@ fn publish(db: &Connection, destination: &Path, restore: bool) -> Result<()> {
     let mut copy = Connection::open(&staging)?;
     init(&mut copy)?;
     copy.execute("DELETE FROM sessions", [])?;
+    crate::reliability::reset_cursor_key(&copy)?;
     verify(&copy)?;
     drop(copy);
     fs::hard_link(&staging, destination.join(output))?;
@@ -55,6 +56,29 @@ fn publish(db: &Connection, destination: &Path, restore: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_and_its_restores_use_independent_cursor_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Connection::open(tmp.path().join("state.sqlite")).unwrap();
+        init(&mut db).unwrap();
+        let secret = |store: &Connection| {
+            store
+                .query_row("SELECT secret FROM cursor_key", [], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        };
+        let backup = tmp.path().join("backup");
+        copy_store(tmp.path(), &backup, false).unwrap();
+        let archived = Connection::open(backup.join("backup.sqlite")).unwrap();
+        assert_ne!(secret(&db), secret(&archived));
+        let restored = tmp.path().join("restored");
+        copy_store(&backup, &restored, true).unwrap();
+        let restored = Connection::open(restored.join("state.sqlite")).unwrap();
+        assert_ne!(secret(&archived), secret(&restored));
+        assert_ne!(secret(&db), secret(&restored));
+    }
 
     #[test]
     fn daemon_starting_in_new_destination_prevents_publication() {

@@ -6,19 +6,18 @@ plutil -lint "$app/Contents/Info.plist"
 tmp=$(mktemp -d /tmp/hm-check.XXXXXXXX)
 cleanup() {
     if [ -n "${cluster_started:-}" ]; then
-        "$tmp/hivemind-db" stop || { echo "Check temporary cluster at $tmp before removing it" >&2; return 1; }
+        "$tmp/hm" admin db stop || { echo "Check temporary cluster at $tmp before removing it" >&2; return 1; }
     fi
     rm -r "$tmp"
 }
 cluster_started=
 trap cleanup EXIT
-cp "$app/Contents/MacOS/hivemind-cli" "$tmp/"
+cp "$app/Contents/MacOS/hm" "$tmp/"
 MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library desktop/Client.swift desktop/Check.swift -o "$tmp/check"
 export HIVEMIND_HOME="$tmp/data" HIVEMIND_DB_HOME="$tmp/cluster"
 if [ "${1:-}" = --postgres ]; then
-    cp "$app/Contents/MacOS/hivemind-db" "$tmp/"
-    "$tmp/hivemind-db" init
+    "$tmp/hm" admin db init
     cluster_started=yes
-    "$tmp/hivemind-db" start
+    "$tmp/hm" admin db start
 fi
 "$tmp/check" "$@"
