@@ -10,14 +10,16 @@ struct Check {
 
     @MainActor
     static func main() async throws {
+        let limit = Data(#"{"v":1,"ok":false,"error":{"code":"capacity"}}"#.utf8)
+        try require(Client.failure(status: 7, result: limit) == .capacity)
         let model = Workspace()
         await model.update()
         try require(model.failure == .offline)
         let home = URL(filePath: ProcessInfo.processInfo.environment["HIVEMIND_HOME"]!)
-        let cli = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("hivemind-cli")
+        let cli = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("hm")
         let daemon = Process()
         daemon.executableURL = cli
-        daemon.arguments = ["serve"]
+        daemon.arguments = ["admin", "service", "start"]
         try daemon.run()
         defer {
             if daemon.isRunning { daemon.terminate() }
@@ -38,24 +40,20 @@ struct Check {
         try require(model.current?.id != project && model.overview?.members.isEmpty == true)
 
         let token = home.appendingPathComponent("ada").path
-        func send(_ command: String, _ op: String, _ args: [String: Any]) throws {
+        func send(_ arguments: [String]) throws {
             let process = Process()
             process.executableURL = cli
-            process.arguments = [command, op]
+            process.arguments = arguments
             process.environment = ProcessInfo.processInfo.environment.merging(["HIVEMIND_TOKEN_FILE": token]) { _, new in new }
-            let input = Pipe()
-            process.standardInput = input
             process.standardOutput = FileHandle.nullDevice
             try process.run()
-            try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: args))
-            try input.fileHandleForWriting.close()
             process.waitUntilExit()
             try require(process.terminationStatus == 0)
         }
-        try send("grant", token, ["project": project, "agent": "ada"])
-        try send("call", "create_memory", ["title": "Release", "body": "Check staging", "category": "handoff"])
-        try send("call", "acquire_lease", ["namespace": "dev", "name": "A", "ttl_ms": 60000])
-        try send("call", "send_message", ["recipient": "ada", "retry_key": "test", "body": "private"])
+        try send(["admin", "session", "grant", project, "ada", "--out", token])
+        try send(["memory", "add", "--title", "Release", "--body", "Check staging", "--kind", "handoff", "--key", "release"])
+        try send(["lease", "acquire", "dev:A", "--ttl", "1m", "--key", "dev"])
+        try send(["send", "ada", "--key", "test", "--body", "private"])
         await model.update(project: project)
         guard let snapshot = model.overview, let session = snapshot.sessions.first else { throw Failed(line: #line) }
         try require(snapshot.messages.first?.sender == "ada" && snapshot.leases.first?.name == "A")

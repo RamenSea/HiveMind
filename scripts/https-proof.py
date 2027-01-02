@@ -184,10 +184,10 @@ def proof(binary, root):
     key.chmod(0o600)
     env = dict(os.environ, HIVEMIND_HOME=str(root), HIVEMIND_TOKEN_FILE=str(token))
 
-    def cli(*args, **data):
-        out = subprocess.run([binary, *args], env=env, input=json.dumps(data), text=True,
+    def cli(*args):
+        out = subprocess.run([binary, "--json", "admin", *args], env=env, text=True,
                              stdout=subprocess.PIPE, check=True, timeout=5)
-        return json.loads(out.stdout)
+        return json.loads(out.stdout)["data"]
 
     def daemon_ready():
         with socket.socket(socket.AF_UNIX) as client:
@@ -197,21 +197,21 @@ def proof(binary, root):
                 return False
             return True
 
-    with running([binary, "serve"], env, daemon_ready) as daemon:
+    with running([binary, "admin", "service", "start"], env, daemon_ready) as daemon:
         @contextmanager
         def restart(during_outage):
             daemon.terminate()
             daemon.wait(timeout=5)
             during_outage()
-            with running([binary, "serve"], env, daemon_ready):
+            with running([binary, "admin", "service", "start"], env, daemon_ready):
                 yield
 
-        project = cli("owner", "create_project", name="HTTPS")["id"]
-        cli("owner", "enroll", project=project, agent="alice", role="member")
-        grant = cli("grant", token, project=project, agent="alice")
+        project = cli("project", "create", "HTTPS")["id"]
+        cli("member", "grant", project, "alice")
+        grant = cli("session", "grant", project, "alice", "--out", token)
 
         def revoke():
-            cli("owner", "revoke", project=project, session=grant["session"])
+            cli("session", "revoke", project, grant["session"], "--yes")
 
         with socket.socket() as callback:
             callback.bind((ADDRESS, 0))
@@ -224,7 +224,7 @@ def proof(binary, root):
                 with socket.create_connection((ADDRESS, port), timeout=1):
                     return True
 
-            command = [binary, "https", str(port), str(callback_port), cert, key, root / "approval"]
+            command = [binary, "admin", "gateway", "serve", str(port), str(callback_port), cert, key, root / "approval"]
             with running(command, env, ready):
                 verify(port, callback_port, root, restart, revoke)
 
@@ -234,5 +234,5 @@ if __name__ == "__main__":
         raise SystemExit("Run without Python optimization to keep assertions enabled.")
     subprocess.run(["cargo", "build", "--locked", "-p", "hivemind"], check=True)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="hm-https-") as directory:
-        proof(Path(os.getenv("CARGO_TARGET_DIR", "target")) / "debug/hivemind", Path(directory))
+        proof(Path(os.getenv("CARGO_TARGET_DIR", "target")) / "debug/hm", Path(directory))
     print("HTTPS discovery, PKCE, audience, origin, host, MCP, replay and revocation passed.")

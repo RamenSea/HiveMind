@@ -8,7 +8,7 @@ import tempfile
 
 
 def proof(binary, directory):
-    cli = binary.with_name("hivemind")
+    cli = binary.with_name("hm")
     home = directory / "cluster"
     env = {"HIVEMIND_DB_HOME": str(home)}
     psql = next(path for path in (
@@ -86,11 +86,11 @@ def proof(binary, directory):
         assert len(rows) == 1 and rows[0]["id"] == first and rows[0]["bytes"] > 0
         run(binary, "delete", first, "--confirm", first)
         assert json.loads(run(binary, "list")) == []
-        created = json.loads(run(cli, "db", "create", "--json"))["id"]
-        run(cli, "db", "delete", created, denied=True)
-        run(cli, "db", "delete", created, "--confirm", first, denied=True)
-        assert json.loads(run(cli, "--json", "db", "list"))[0]["id"] == created
-        run(cli, "db", "delete", created, "--confirm", created)
+        created = json.loads(run(cli, "admin", "db", "create", "--json"))["data"]["id"]
+        run(cli, "admin", "db", "delete", created, denied=True)
+        run(cli, "admin", "db", "delete", created, "--confirm", first, denied=True)
+        assert json.loads(run(cli, "--json", "admin", "db", "list"))["data"][0]["id"] == created
+        run(cli, "admin", "db", "delete", created, "--confirm", created)
         assert json.loads(run(binary, "list")) == []
     finally:
         run(binary, "stop")

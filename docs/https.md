@@ -10,7 +10,7 @@ Use a PEM certificate chain valid for the IP address `127.0.0.1` and its matchin
 
 ```sh
 export HIVEMIND_TOKEN_FILE="$HIVEMIND_HOME/alice"
-target/debug/hivemind https 8443 8484 "$HOME/.hive-tls/cert.pem" "$HOME/.hive-tls/key.pem" "$HIVEMIND_HOME/approval"
+target/debug/hm admin gateway serve 8443 8484 "$HOME/.hive-tls/cert.pem" "$HOME/.hive-tls/key.pem" "$HIVEMIND_HOME/approval"
 ```
 
 The first port is the gateway. The second is reserved for the client's callback listener. Use distinct ports from 1024 through 65535. Choose a new approval file path for each launch. The gateway writes a private approval key there. Only enter that key on the exact HTTPS origin you started, after initiating the connection yourself and checking the callback. The key can authorize further connections while that gateway runs. Keep it away from the client. Remove the approval file after shutdown.

@@ -2,7 +2,13 @@
 
 Status: this document records the original proposal. See the [README](../README.md) for runnable commands and the [delivery plan](build-plan.md) for the implementation sequence.
 
-The local service uses Rust, a private Unix socket and SQLite. The project directory aggregates self-reported capabilities from unrevoked sessions. The SwiftUI client bundles the owner CLI and a separate PostgreSQL 16 manager. Agents connect through stdio or an opt-in loopback HTTPS gateway. Direct PostgreSQL access stays owner-only. Remote relays, provider-specific wake integrations, hard disk quotas and enforceable fencing remain future work.
+The local service uses Rust, a private Unix socket and SQLite. The project directory aggregates self-reported capabilities from unrevoked sessions. The SwiftUI client bundles `hm` for both owner operations and local PostgreSQL 16 management. Trusted shell agents use direct CLI commands. Restricted agents connect through stdio or an opt-in loopback HTTPS gateway. Direct PostgreSQL access stays owner-only. Remote relays, provider-specific wake integrations, hard disk quotas and enforceable fencing remain future work.
+
+## CLI and delivery decisions
+
+A process tree selects one agent session through a private file. The daemon authenticates each operation, including every poll made during a client-side wait. A directory or display name never selects authority. The CLI generates agent arguments and offline discovery from the same operation definitions used for MCP. The owner interface remains explicit. An unrestricted shell running as the local owner can access owner files, so session selection alone provides no sandbox.
+
+The brief combines a consistent snapshot with a byte budget. Its watermark tracks future activity independently of pending mail. The client acknowledges a delivery separately from reading it or replying. The daemon commits retry receipts and history alongside each mutation. A replay checks current access and lease validity. The signed cursor binds the query to a durable project and identity. Restoring state rotates the key because the history of two copies can diverge.
 
 ## Process model
 

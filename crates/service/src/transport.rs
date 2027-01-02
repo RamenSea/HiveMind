@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub const REQUEST: usize = 65536;
+const PROTOCOL: u64 = 1;
 const RESPONSE: usize = 262144;
 const TIMEOUT: Duration = Duration::from_secs(3);
 pub fn home() -> Result<PathBuf> {
@@ -82,7 +83,9 @@ pub fn request(token: &str, op: &str, args: Value) -> Result<Value> {
     let dir = home()?;
     private(&dir, true)?;
     let mut stream = UnixStream::connect(dir.join("daemon.sock"))?;
-    let req = json!({"token":token,"op":op,"args":args}).to_string();
+    // Older daemons dispatch on "op" and ignore new fields such as temporary.
+    // Omitting that key makes them reject the request before any mutation.
+    let req = json!({"v":PROTOCOL,"token":token,"operation":op,"args":args}).to_string();
     if req.len() >= REQUEST {
         return Err("too_large".into());
     }
@@ -94,6 +97,7 @@ pub fn request(token: &str, op: &str, args: Value) -> Result<Value> {
             "not_found" => "not_found",
             "conflict" => "conflict",
             "invalid" => "invalid",
+            "invalid_cursor" => "invalid_cursor",
             "too_large" => "too_large",
             "lease_lost" => "lease_lost",
             "busy" => "busy",
@@ -119,8 +123,11 @@ pub fn elapsed() -> Duration {
 }
 
 fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
+    if req["v"] != PROTOCOL || req.get("op").is_some() {
+        return Err("invalid".into());
+    }
     let token = field(req, "token", 128)?;
-    let op = field(req, "op", 64)?;
+    let op = field(req, "operation", 64)?;
     let args = &req["args"];
     if !args.is_object() {
         return Err("invalid".into());
@@ -131,11 +138,12 @@ fn handle(db: &mut Connection, owner: &[u8], req: &Value) -> Result<String> {
         .map_err(|_| "clock")?
         .as_millis() as i64;
     let tick = elapsed().as_millis() as i64;
+    registry::expire(&tx, now)?;
     let result = if digest(token) == owner {
         registry::admin(&tx, op, args, now, tick)?
     } else {
         let a = registry::actor(&tx, token, now, tick)?;
-        domain(&tx, &a, op, args)?
+        reliability::call(&tx, &a, op, args)?
     };
     let reply = json!({"result":result}).to_string();
     if reply.len() >= RESPONSE {
@@ -238,4 +246,31 @@ pub fn agent_token(file: Option<&PathBuf>) -> Result<String> {
         .or_else(|| env::var_os("HIVEMIND_TOKEN_FILE").map(PathBuf::from))
         .ok_or("denied")?;
     read_key(&path, "session-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_wire_requests_cannot_issue_sessions() {
+        let mut world = test_support::World::new();
+        let owner = digest("owner");
+        let args = json!({"project":"p","agent":"alice","temporary":true});
+        for request in [
+            json!({"token":"owner","op":"grant","args":args}),
+            json!({"token":"owner","operation":"grant","args":args}),
+            json!({"v":2,"token":"owner","operation":"grant","args":args}),
+        ] {
+            assert!(handle(&mut world.db, &owner, &request).is_err());
+        }
+        assert_eq!(
+            world
+                .db
+                .query_row("SELECT count(*) FROM temporary_sessions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
 }

@@ -1,61 +1,11 @@
+mod common;
+use common::*;
 use serde_json::{json, Value};
-use std::{
-    io::Write,
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
-const BIN: &str = env!("CARGO_BIN_EXE_hivemind");
-struct Daemon(Child);
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        self.0.wait().unwrap();
-    }
-}
-fn command(dir: &Path) -> Command {
-    let mut c = Command::new(BIN);
-    c.env("HIVEMIND_HOME", dir)
-        .env_remove("HIVEMIND_TOKEN_FILE");
-    c
-}
-fn serve(dir: &Path) -> Daemon {
-    let mut daemon = Daemon(command(dir).arg("serve").spawn().unwrap());
-    let start = Instant::now();
-    while std::os::unix::net::UnixStream::connect(dir.join("daemon.sock")).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(5) && daemon.0.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    daemon
-}
-fn run(dir: &Path, who: &str, op: &str, args: Value) -> Option<Value> {
-    let mut c = command(dir);
-    if who == "grant" {
-        c.arg("grant").arg(dir.join(op));
-    } else if who == "owner" {
-        c.args(["owner", op]);
-    } else {
-        c.env("HIVEMIND_TOKEN_FILE", dir.join(who))
-            .args(["call", op]);
-    }
-    let mut p = c
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    write!(p.stdin.take().unwrap(), "{args}").unwrap();
-    let output = p.wait_with_output().unwrap();
-    if !output.status.success() {
-        assert!(output.stdout.is_empty());
-        return None;
-    }
-    Some(serde_json::from_slice(&output.stdout).unwrap())
-}
+use std::{io::Write, path::Path, process::Stdio};
 fn mcp(dir: &Path) -> Value {
     let mut child = command(dir)
         .env("HIVEMIND_TOKEN_FILE", dir.join("bob"))
-        .arg("mcp")
+        .args(["mcp", "serve"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -90,53 +40,111 @@ fn offline_handoff_through_local_clients() {
     let home = tmp.path().join("state");
     let d = home.as_path();
     let daemon = serve(d);
-    let owner = |op, args| run(d, "owner", op, args).unwrap();
-    let project = owner("create_project", json!({"name":"Build"}))["id"].clone();
-    let other = owner("create_project", json!({"name":"Separate"}))["id"].clone();
+    let p = project(d, "Build");
+    let other = project(d, "Separate");
     for agent in ["alice", "bob", "eve"] {
-        let p = if agent == "eve" { &other } else { &project };
-        owner("enroll", json!({"project":p,"agent":agent,"role":"member"}));
-        let grant = run(d, "grant", agent, json!({"project":p,"agent":agent})).unwrap();
-        assert!(grant.get("token").is_none());
+        let target = if agent == "eve" { &other } else { &p };
+        enroll(d, target, agent);
+        assert!(data(grant(d, target, agent)).get("token").is_none());
     }
-    assert!(run(d, "alice", "projects", json!({})).is_none());
-    let decision = run(
-        d,
-        "alice",
-        "record_project_event",
-        json!({"kind":"decision","summary":"Use SQLite","retry_key":"choice"}),
+    // A session cannot cross into the owner API even with raw socket access.
+    let mut stream = std::os::unix::net::UnixStream::connect(d.join("daemon.sock")).unwrap();
+    let token = std::fs::read_to_string(d.join("alice")).unwrap();
+    writeln!(
+        stream,
+        "{}",
+        json!({"v":1,"token":token,"operation":"projects","args":{}})
     )
     .unwrap();
-    let memory = run(
-        d,
-        "alice",
-        "create_memory",
-        json!({"category":"decision","title":"Store","body":"SQLite","event_ids":[decision["id"]]}),
-    )
-    .unwrap();
-    let sent = run(
-        d,
-        "alice",
-        "send_message",
-        json!({"recipient":"bob","body":"Review store","retry_key":"one"}),
-    )
-    .unwrap();
+    let denied: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(denied, json!({"error":"unknown_operation"}));
+    let alice = |args: &[&str]| data(as_agent(d, "alice").args(args).output().unwrap());
+    let decision = alice(&[
+        "record",
+        "decision",
+        "--body",
+        "Use SQLite",
+        "--key",
+        "choice",
+    ]);
+    let memory = alice(&[
+        "memory",
+        "add",
+        "--kind",
+        "decision",
+        "--title",
+        "Store",
+        "--body",
+        "SQLite",
+        "--event-id",
+        decision["id"].as_str().unwrap(),
+        "--key",
+        "store",
+    ]);
+    let reference = format!("{}@1", memory["id"].as_str().unwrap());
+    let send = [
+        "send",
+        "bob",
+        "--body",
+        "Review store",
+        "--key",
+        "one",
+        "--ref",
+        &reference,
+    ];
+    let sent = alice(&send);
     drop(daemon);
     let _daemon = serve(d);
+    assert_eq!(alice(&send), sent);
     assert_eq!(mcp(d)["memories"][0]["id"], memory["id"]);
-    assert!(run(d, "eve", "get_memory", json!({"id":memory["id"]})).is_none());
-    let inbox = run(d, "bob", "inbox", json!({})).unwrap();
-    assert_eq!(inbox["messages"][0]["id"], sent["id"]);
-    run(d, "bob", "ack_message", sent).unwrap();
-    let overview = owner("overview", json!({"project":project}));
-    assert!(overview["messages"][0]["acknowledged"].is_number());
+    let mid = sent["id"].as_str().unwrap();
+    for args in [
+        ["memory", "show", memory["id"].as_str().unwrap()].as_slice(),
+        &["read", mid],
+    ] {
+        assert_eq!(
+            as_agent(d, "eve")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(5)
+        );
+    }
+    let bob = |args: &[&str]| data(as_agent(d, "bob").args(args).output().unwrap());
+    let brief = bob(&["brief", "--budget", "2048"]);
+    assert!(brief.to_string().len() <= 2048);
+    assert_eq!(brief["pending"], 1);
+    assert_eq!(brief["messages"][0]["id"], mid);
+    assert_eq!(bob(&["read", mid])["ref"], reference);
+    assert_eq!(bob(&["inbox"])["messages"][0]["id"], mid);
+    let reply = ["reply", mid, "--body", "Done", "--key", "result"];
+    assert_eq!(bob(&reply), bob(&reply));
+    let result = alice(&["inbox", "--wait", "1s"]);
+    assert_eq!(result["messages"][0]["reply_to"], mid);
+    assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+    bob(&["ack", mid]);
+    assert_eq!(bob(&["inbox"])["messages"], json!([]));
+    assert_eq!(bob(&["inbox", "--all"])["messages"][0]["id"], mid);
+    let overview = cli(d, &["admin", "project", "show", &p]);
+    assert!(overview["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == mid && m["acknowledged"].is_number()));
     assert_eq!(overview["sessions"].as_array().unwrap().len(), 2);
-    owner("remove_member", json!({"project":project,"agent":"bob"}));
-    owner(
-        "enroll",
-        json!({"project":project,"agent":"bob","role":"member"}),
+    cli(d, &["admin", "member", "revoke", &p, "bob", "--yes"]);
+    enroll(d, &p, "bob");
+    assert_eq!(
+        as_agent(d, "bob")
+            .arg("inbox")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(4)
     );
-    assert!(run(d, "bob", "inbox", json!({})).is_none());
 }
 
 #[test]
@@ -148,7 +156,7 @@ fn refuses_unknown_schema_and_preserves_unrelated_socket_path() {
     let dir = tmp.path().join("state");
     let d = serve(&dir);
     assert!(!command(&dir)
-        .arg("serve")
+        .args(["admin", "service", "start"])
         .output()
         .unwrap()
         .status
@@ -157,12 +165,18 @@ fn refuses_unknown_schema_and_preserves_unrelated_socket_path() {
     let path = dir.join("daemon.sock");
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "important").unwrap();
-    let out = command(&dir).arg("serve").output().unwrap();
+    let out = command(&dir)
+        .args(["admin", "service", "start"])
+        .output()
+        .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("socket_path"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "important");
     let db = rusqlite::Connection::open(dir.join("state.sqlite")).unwrap();
     db.execute_batch("PRAGMA user_version=42").unwrap();
-    let out = command(&dir).arg("serve").output().unwrap();
+    let out = command(&dir)
+        .args(["admin", "service", "start"])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("schema"));
 }
@@ -175,16 +189,20 @@ fn rejected_grant_leaves_path_available_and_retry_preserves_issued_token() {
         .unwrap();
     let dir = tmp.path().join("state");
     let _daemon = serve(&dir);
-    let p = run(&dir, "owner", "create_project", json!({"name":"Build"})).unwrap();
-    let member = json!({"project":p["id"], "agent":"alice", "role":"member"});
-    let grant = || run(&dir, "grant", "alice", member.clone());
-    assert!(grant().is_none());
+    let p = project(&dir, "Build");
+    let issue = || grant(&dir, &p, "alice");
+    assert!(!issue().status.success());
     assert!(!dir.join("alice").exists());
-    run(&dir, "owner", "enroll", member.clone()).unwrap();
-    let issued = grant().unwrap();
-    assert!(grant().is_none());
-    assert!(run(&dir, "alice", "inbox", json!({})).is_some());
-    let view = run(&dir, "owner", "overview", json!({"project":p["id"]})).unwrap();
+    enroll(&dir, &p, "alice");
+    let issued = data(issue());
+    assert!(!issue().status.success());
+    assert!(as_agent(&dir, "alice")
+        .arg("inbox")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let view = cli(&dir, &["admin", "project", "show", &p]);
     assert_eq!(
         view["sessions"],
         json!([{"id":issued["session"], "agent":"alice"}])
@@ -201,58 +219,52 @@ fn private_snapshot_keeps_history_but_invalidates_grants() {
     let backup = tmp.path().join("backup");
     let fresh = tmp.path().join("new");
     let _server = serve(&dir);
-    let p = run(&dir, "owner", "create_project", json!({"name":"Build"})).unwrap();
-    let member = json!({"project":p["id"],"agent":"alice","role":"member"});
-    run(&dir, "owner", "enroll", member.clone()).unwrap();
-    run(&dir, "grant", "alice", member).unwrap();
+    let p = project(&dir, "Build");
+    enroll(&dir, &p, "alice");
+    data(grant(&dir, &p, "alice"));
     assert!(command(&dir)
-        .arg("backup")
+        .args(["admin", "state", "backup"])
         .arg(&backup)
         .status()
         .unwrap()
         .success());
     assert!(!command(&dir)
-        .arg("restore")
+        .args(["admin", "state", "restore"])
         .arg(&backup)
         .output()
         .unwrap()
         .status
         .success());
     assert!(command(&fresh)
-        .arg("restore")
+        .args(["admin", "state", "restore"])
         .arg(&backup)
         .status()
         .unwrap()
         .success());
     let _fresh = serve(&fresh);
-    let view = run(&fresh, "owner", "overview", json!({"project":p["id"]})).unwrap();
+    let view = cli(&fresh, &["admin", "project", "show", &p]);
     assert_eq!(view["sessions"], json!([]));
     assert_eq!(view["members"][0]["agent"], "alice");
     assert_eq!(view["events"][0]["kind"], "grant");
     assert!(
         std::fs::read(dir.join("owner")).unwrap() != std::fs::read(fresh.join("owner")).unwrap()
     );
-    assert!(run(&dir, "alice", "inbox", json!({})).is_some());
+    assert!(as_agent(&dir, "alice")
+        .arg("inbox")
+        .output()
+        .unwrap()
+        .status
+        .success());
     std::fs::write(backup.join("backup.sqlite"), "bad").unwrap();
     let bad = tmp.path().join("bad");
     assert!(!command(&bad)
-        .arg("restore")
+        .args(["admin", "state", "restore"])
         .arg(&backup)
         .output()
         .unwrap()
         .status
         .success());
     assert!(!bad.exists());
-}
-
-fn cli(dir: &Path, args: &[&str]) -> Value {
-    let output = command(dir).arg("--json").args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -264,37 +276,21 @@ fn named_commands_deliver_stdin_without_leaking_credentials_or_interpreting_cont
     let home = tmp.path().join("state");
     let dir = home.as_path();
     let _daemon = serve(dir);
-    let p = cli(dir, &["project", "create", "--name", "Local demo"]);
+    let p = cli(dir, &["admin", "project", "create", "Local demo"]);
     let project = p["id"].as_str().unwrap();
-    assert_eq!(cli(dir, &["project", "list"])[0]["id"], project);
-    assert_eq!(cli(dir, &["status"])["projects"], 1);
+    assert_eq!(cli(dir, &["admin", "project", "list"])[0]["id"], project);
+    assert_eq!(cli(dir, &["admin", "service", "status"])["projects"], 1);
     let secret = dir.join("alice");
     let file = secret.to_str().unwrap();
     cli(
         dir,
         &[
-            "member",
-            "add",
-            "--project",
-            project,
-            "--agent",
-            "alice",
-            "--role",
-            "member",
+            "admin", "member", "grant", project, "alice", "--role", "member",
         ],
     );
     let grant = cli(
         dir,
-        &[
-            "session",
-            "grant",
-            "--project",
-            project,
-            "--agent",
-            "alice",
-            "--out",
-            file,
-        ],
+        &["admin", "session", "grant", project, "alice", "--out", file],
     );
     assert_eq!(grant.as_object().unwrap().len(), 1);
     let session = grant["session"].as_str().unwrap();
@@ -305,13 +301,11 @@ fn named_commands_deliver_stdin_without_leaking_credentials_or_interpreting_cont
     let mut send = command(dir)
         .env("HIVEMIND_TOKEN_FILE", file)
         .args([
-            "message",
             "send",
-            "--to",
             "alice",
             "--body",
             "-",
-            "--retry-key",
+            "--key",
             "one",
             "--correlation-id",
             "task",
@@ -329,8 +323,8 @@ fn named_commands_deliver_stdin_without_leaking_credentials_or_interpreting_cont
         .unwrap();
     let reply = send.wait_with_output().unwrap();
     assert!(reply.status.success());
-    let sent: Value = serde_json::from_slice(&reply.stdout).unwrap();
-    let inbox = ["message", "inbox", "--token-file", file];
+    let sent = data(reply);
+    let inbox = ["inbox", "--token-file", file];
     let output = command(dir).args(inbox).output().unwrap();
     assert!(output.status.success());
     assert!(!output.stdout.contains(&0x1b));
@@ -340,42 +334,20 @@ fn named_commands_deliver_stdin_without_leaking_credentials_or_interpreting_cont
     assert_eq!(msg["id"], sent["id"]);
     cli(
         dir,
-        &[
-            "message",
-            "ack",
-            "--id",
-            msg["id"].as_str().unwrap(),
-            "--token-file",
-            file,
-        ],
+        &["ack", msg["id"].as_str().unwrap(), "--token-file", file],
     );
     assert_eq!(cli(dir, &inbox)["messages"], json!([]));
-    let revoke = [
-        "session",
-        "revoke",
-        "--project",
-        project,
-        "--session",
-        session,
-    ];
+    let revoke = ["admin", "session", "revoke", project, session];
     assert!(!command(dir).args(revoke).output().unwrap().status.success());
     assert_eq!(
-        cli(dir, &["project", "show", "--project", project])["sessions"][0]["id"],
+        cli(dir, &["admin", "project", "show", project])["sessions"][0]["id"],
         session
     );
     cli(dir, &[&revoke[..], &["--yes"]].concat());
     assert!(!command(dir).args(inbox).output().unwrap().status.success());
     cli(
         dir,
-        &[
-            "member",
-            "remove",
-            "--project",
-            project,
-            "--agent",
-            "alice",
-            "--yes",
-        ],
+        &["admin", "member", "revoke", project, "alice", "--yes"],
     );
 }
 
@@ -386,16 +358,15 @@ fn mcp_rejects_invalid_home_before_serving_with_an_external_session() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let home = tmp.path().join("state");
     let _daemon = serve(&home);
-    let project = run(&home, "owner", "create_project", json!({"name":"Demo"})).unwrap();
-    let member = json!({"project":project["id"],"agent":"ada","role":"member"});
-    run(&home, "owner", "enroll", member.clone()).unwrap();
-    run(&home, "grant", "ada", member).unwrap();
+    let p = project(&home, "Demo");
+    enroll(&home, &p, "ada");
+    data(grant(&home, &p, "ada"));
     let insecure = tmp.path().join("shared");
     std::fs::create_dir(&insecure).unwrap();
     std::fs::set_permissions(&insecure, std::fs::Permissions::from_mode(0o755)).unwrap();
     let starts = |dir: &Path| {
         command(dir)
-            .args(["mcp", "--token-file"])
+            .args(["mcp", "serve", "--token-file"])
             .arg(home.join("ada"))
             .output()
             .unwrap()
@@ -417,10 +388,9 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
     let home = tmp.path().join("state");
     let d = home.as_path();
     let _daemon = serve(d);
-    let project = run(d, "owner", "create_project", json!({"name":"Demo"})).unwrap();
-    let member = json!({"project":project["id"],"agent":"ada","role":"coordinator"});
-    run(d, "owner", "enroll", member.clone()).unwrap();
-    run(d, "grant", "ada", member).unwrap();
+    let p = project(d, "Demo");
+    enroll(d, &p, "ada");
+    data(grant(d, &p, "ada"));
     let file = d.join("ada");
     let agent = |args: &[&str]| {
         cli(
@@ -429,35 +399,34 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
         )
     };
     agent(&[
-        "agent",
-        "capabilities",
+        "advertise",
         "--capability",
         "review",
         "--capability",
         "build",
     ]);
     assert_eq!(
-        agent(&["agent", "list", "--capability", "build"])["agents"][0]["capabilities"],
+        agent(&["members", "--capability", "build"])["agents"][0]["capabilities"],
         json!(["build", "review"])
     );
     let event = agent(&[
-        "history",
         "record",
-        "--kind",
         "decision",
-        "--summary",
+        "--body",
         "Database choice",
-        "--retry-key",
+        "--key",
         "db",
     ]);
     assert_eq!(
-        agent(&["history", "list", "--kind", "decision", "--limit", "1"])["events"][0]["id"],
+        agent(&["activity", "--kind", "decision", "--limit", "1"])["events"][0]["id"],
         event["id"]
     );
     let memory = agent(&[
         "memory",
-        "create",
-        "--category",
+        "add",
+        "--key",
+        "db-choice",
+        "--kind",
         "decision",
         "--title",
         "Database",
@@ -474,40 +443,29 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
     ]);
     let id = memory["id"].as_str().unwrap();
     assert_eq!(
-        agent(&["memory", "search", "--tag", "db"])["items"][0]["tags"],
+        agent(&["memory", "find", "--tag", "db"])["items"][0]["tags"],
         json!(["db", "local"])
     );
+    assert_eq!(agent(&["brief", "SQLite"])["memories"][0]["id"], id);
     assert_eq!(
-        agent(&["context", "show", "--query", "SQLite"])["memories"][0]["id"],
-        id
-    );
-    assert_eq!(
-        agent(&[
-            "memory",
-            "update",
-            "--id",
-            id,
-            "--expected-revision",
-            "1",
-            "--tag",
-            ""
-        ])["tags"],
+        agent(&["memory", "revise", "--key", "change", id, "--expect", "1", "--tag", ""])["tags"],
         json!([])
     );
     assert_eq!(
-        agent(&["memory", "get", "--id", id, "--revision", "1"])["event_ids"][0],
+        agent(&["memory", "show", id, "--revision", "1"])["event_ids"][0],
         event["id"]
     );
     assert_eq!(
-        agent(&["memory", "get", "--id", id])["review_at"],
+        agent(&["memory", "show", id])["review_at"],
         2000000000000_i64
     );
     let update = [
         "memory",
-        "update",
-        "--id",
+        "revise",
+        "--key",
+        "remove-date",
         id,
-        "--expected-revision",
+        "--expect",
         "2",
         "--clear-review-at",
     ];
@@ -519,21 +477,62 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
         .unwrap();
     assert_eq!(conflict.status.code(), Some(2));
     assert_eq!(agent(&update).get("review_at"), Some(&Value::Null));
-    agent(&["memory", "archive", "--id", id, "--expected-revision", "3"]);
-    assert_eq!(agent(&["memory", "search"])["items"], json!([]));
+    agent(&["memory", "archive", "--key", "archive", id, "--expect", "3"]);
+    assert_eq!(agent(&["memory", "find"])["items"], json!([]));
     let lock = agent(&[
         "lease",
         "acquire",
-        "--namespace",
+        "dev:emulator",
+        "--ttl",
+        "30s",
+        "--key",
         "dev",
-        "--name",
-        "emulator",
-        "--ttl-ms",
-        "30000",
     ]);
     let key = lock["lease_id"].as_str().unwrap();
-    agent(&["lease", "renew", "--lease-id", key, "--ttl-ms", "60000"]);
+    agent(&["lease", "renew", key, "--ttl", "1m", "--key", "renew"]);
     assert_eq!(agent(&["lease", "list"])["leases"][0]["lease_id"], key);
-    agent(&["lease", "release", "--lease-id", key]);
+    agent(&["lease", "release", key]);
     assert_eq!(agent(&["lease", "list"])["leases"], json!([]));
+}
+
+#[test]
+fn temporary_grant_is_not_dispatchable_by_an_unversioned_daemon() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tmp.path();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = dir.join("owner");
+    std::fs::write(&owner, format!("owner-{}", "x".repeat(72))).unwrap();
+    std::fs::set_permissions(owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+    let mut client = command(dir)
+        .args([
+            "admin", "session", "launch", "p", "alice", "--", "hm", "brief",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < timeout && client.try_wait().unwrap().is_none());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    writeln!(stream, "{}", json!({"error":"invalid"})).unwrap();
+    assert!(!client.wait().unwrap().success());
+    assert!(request.get("op").is_none());
+    assert_eq!(request["operation"], "grant");
+    assert_eq!(request["args"]["temporary"], true);
 }

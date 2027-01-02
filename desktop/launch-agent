@@ -6,12 +6,12 @@ from pathlib import Path
 
 if len(sys.argv) != 2:
     raise SystemExit("usage: desktop/launch-agent PATH/TO/HiveMind.app")
-binary = (Path(sys.argv[1]) / "Contents/MacOS/hivemind-cli").resolve(strict=True)
+binary = (Path(sys.argv[1]) / "Contents/MacOS/hm").resolve(strict=True)
 if not binary.is_file():
     raise SystemExit("missing bundled CLI")
 plistlib.dump({
     "Label": "local.hivemind.daemon",
-    "ProgramArguments": [str(binary), "serve"],
+    "ProgramArguments": [str(binary), "admin", "service", "start"],
     "RunAtLoad": True,
     "KeepAlive": {"SuccessfulExit": False},
     "ThrottleInterval": 30,

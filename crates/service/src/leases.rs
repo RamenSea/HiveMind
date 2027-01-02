@@ -1,6 +1,6 @@
 use crate::{event, field, id, number, Actor, Result};
 use hivemind_core::ResourceKey;
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 pub const SCHEMA: &str = "
@@ -46,16 +46,39 @@ pub fn call(db: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
     }
 }
 
-fn deadline(tick: i64, args: &Value) -> Result<i64> {
+// Temporary credentials expire on wall time. Cap the monotonic deadline at
+// issuance and recheck the wall limit when reporting a live lease.
+fn bounded_ms(a: &Actor, duration: i64, expires: Option<i64>) -> i64 {
+    expires.map_or(duration, |end| duration.min(end.saturating_sub(a.now)))
+}
+
+fn owner_duration(db: &Transaction<'_>, a: &Actor, duration: i64) -> Result<i64> {
+    let expires = db
+        .query_row(
+            "SELECT expires FROM temporary_sessions WHERE session=?",
+            [&a.session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let remaining = bounded_ms(a, duration, expires);
+    if remaining <= 0 {
+        return Err("lease_lost".into());
+    }
+    Ok(remaining)
+}
+
+fn deadline(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<i64> {
     let ttl = number(args, "ttl_ms")?;
     if !(1..=3_600_000).contains(&ttl) {
         return Err("invalid".into());
     }
-    tick.checked_add(ttl).ok_or("invalid".into())
+    a.tick
+        .checked_add(owner_duration(db, a, ttl)?)
+        .ok_or("invalid".into())
 }
 
 fn acquire(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
-    let deadline = deadline(a.tick, args)?;
+    let deadline = deadline(db, a, args)?;
     let resource = ResourceKey::new(field(args, "namespace", 128)?, field(args, "name", 512)?)
         .map_err(|_| "invalid")?;
     let lease = id();
@@ -83,7 +106,7 @@ fn acquire(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
 }
 
 fn renew(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
-    let deadline = deadline(a.tick, args)?;
+    let deadline = deadline(db, a, args)?;
     let lease = field(args, "lease_id", 36)?;
     let renewed = db.execute(
         "UPDATE leases SET deadline=? WHERE id=? AND project=? AND session=? AND deadline>?",
@@ -96,6 +119,19 @@ fn renew(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     Ok(json!({"lease_id":lease,"remaining_ms":deadline - a.tick}))
 }
 
+// A successful retry must not imply ownership after expiry, release or restart.
+pub fn current(db: &Transaction<'_>, a: &Actor, lease: &str) -> Result<Value> {
+    let deadline = db
+        .query_row(
+            "SELECT deadline FROM leases WHERE id=? AND project=? AND session=? AND deadline>?",
+            params![lease, a.project, a.session, a.tick],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or("lease_lost")?;
+    Ok(json!({"lease_id":lease,"remaining_ms":owner_duration(db,a,deadline-a.tick)?}))
+}
+
 fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     let after = match args.get("after") {
         None => "",
@@ -103,11 +139,13 @@ fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
     };
     const PAGE: u16 = 32;
     let mut stmt = db.prepare(
-        "SELECT l.id, l.namespace, l.name, s.agent, l.deadline
+        "SELECT l.id, l.namespace, l.name, s.agent, l.deadline, t.expires
          FROM leases l JOIN sessions s ON l.session=s.id AND l.project=s.project
-         WHERE l.project=? AND l.deadline>? AND l.id>? ORDER BY l.id LIMIT ?",
+         LEFT JOIN temporary_sessions t ON t.session=l.session
+         WHERE l.project=? AND l.deadline>? AND l.id>? AND (t.expires IS NULL OR t.expires>?)
+         ORDER BY l.id LIMIT ?",
     )?;
-    let mut rows = stmt.query(params![a.project, a.tick, after, PAGE + 1])?;
+    let mut rows = stmt.query(params![a.project, a.tick, after, a.now, PAGE + 1])?;
     let mut leases: Vec<Value> = Vec::new();
     let mut next = Value::Null;
     while let Some(row) = rows.next()? {
@@ -120,7 +158,7 @@ fn list(db: &Transaction<'_>, a: &Actor, args: &Value) -> Result<Value> {
             "namespace": row.get::<_, String>(1)?,
             "name": row.get::<_, String>(2)?,
             "agent": row.get::<_, String>(3)?,
-            "remaining_ms": row.get::<_, i64>(4)? - a.tick
+            "remaining_ms": bounded_ms(a,row.get::<_, i64>(4)? - a.tick,row.get(5)?)
         }));
     }
     Ok(json!({"leases": leases, "next": next}))
@@ -133,6 +171,45 @@ mod tests {
 
     fn resource() -> Value {
         json!({"namespace":"tool", "name":"ios", "ttl_ms":100})
+    }
+
+    #[test]
+    fn temporary_session_bounds_acquire_renew_listing_and_replay() {
+        let mut w = World::new();
+        let tx = w.db.transaction().unwrap();
+        tx.execute("INSERT INTO temporary_sessions VALUES('alice',1050)", [])
+            .unwrap();
+        let request = |who: &str, now, tick, op, args: Value| {
+            let actor = crate::registry::actor(&tx, who, now, tick).unwrap();
+            crate::reliability::call(&tx, &actor, op, &args).unwrap()
+        };
+        let mut acquire = resource();
+        acquire["retry_key"] = json!("a");
+        let first = request("alice", 1000, 500, "acquire_lease", acquire.clone());
+        assert_eq!(first["remaining_ms"], 50);
+        let renew = json!({"lease_id":first["lease_id"],"ttl_ms":200,"retry_key":"r"});
+        assert_eq!(
+            request("alice", 1010, 510, "renew_lease", renew.clone())["remaining_ms"],
+            40
+        );
+        // Wall time has jumped forward by more than the monotonic clock.
+        assert_eq!(
+            request("alice", 1049, 520, "acquire_lease", acquire)["remaining_ms"],
+            1
+        );
+        assert_eq!(
+            request("alice", 1049, 520, "renew_lease", renew)["remaining_ms"],
+            1
+        );
+        assert_eq!(
+            request("bob", 1049, 520, "list_leases", json!({}))["leases"][0]["remaining_ms"],
+            1
+        );
+        // A backward jump cannot extend the original monotonic deadline.
+        assert_eq!(
+            request("bob", 900, 550, "list_leases", json!({}))["leases"],
+            json!([])
+        );
     }
 
     #[test]

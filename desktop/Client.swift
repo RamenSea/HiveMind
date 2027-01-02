@@ -41,6 +41,7 @@ struct Overview: Decodable {
 
 enum ClientError: String, Error {
     case offline = "Start the HiveMind daemon, then refresh."
+    case capacity = "The project, member or session limit has been reached."
     case denied = "Owner access denied. Check the local HiveMind home and refresh."
     case rejected = "The daemon rejected the request. Check your input and refresh."
     case unavailable = "The selected project is outside the displayed list. Choose another project or use the owner CLI."
@@ -49,39 +50,72 @@ enum ClientError: String, Error {
 
 enum Client {
     static func read<T: Decodable & Sendable>(_ op: String, _ args: [String: String] = [:]) async throws -> T {
-        let result = try await run("hivemind-cli", ["owner", op], input: JSONEncoder().encode(args))
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        do { return try decoder.decode(T.self, from: result) }
-        catch { throw ClientError.incompatible }
+        func value(_ key: String) throws -> String {
+            guard let v = args[key], !v.utf8.contains(0) else { throw ClientError.rejected }
+            return v
+        }
+        let command: [String]
+        switch op {
+        case "projects": command = ["project", "list"]
+        case "create_project": command = ["project", "create", "--", try value("name")]
+        case "overview":
+            var show = ["project", "show", try value("project")]
+            if args["query"] != nil { show.append("--query=" + (try value("query"))) }
+            command = show
+        case "enroll": command = ["member", "grant", "--role", try value("role"), "--", try value("project"), try value("agent")]
+        case "revoke": command = ["session", "revoke", "--yes", "--", try value("project"), try value("session")]
+        case "remove_member": command = ["member", "revoke", "--yes", "--", try value("project"), try value("agent")]
+        default: throw ClientError.incompatible
+        }
+        return try await run(command)
     }
 
-    static func run(_ executable: String, _ arguments: [String], input data: Data = Data()) async throws -> Data {
+    static func failure(status: Int32, result: Data) -> ClientError {
+        switch status {
+        case 7:
+            struct Failure: Decodable {
+                struct Detail: Decodable { let code: String }
+                let v: Int
+                let error: Detail
+            }
+            guard let reply = try? JSONDecoder().decode(Failure.self, from: result), reply.v == 1 else {
+                return .incompatible
+            }
+            switch reply.error.code {
+            case "capacity": return .capacity
+            case "io", "timeout": return .offline
+            default: return .rejected
+            }
+        case 3, 4: return .denied
+        default: return .rejected
+        }
+    }
+
+    private struct Envelope<T: Decodable>: Decodable { let v: Int; let data: T }
+    static func run<T: Decodable & Sendable>(_ arguments: [String]) async throws -> T {
         try await Task.detached {
             guard let directory = Bundle.main.executableURL?.deletingLastPathComponent() else {
                 throw ClientError.incompatible
             }
             let process = Process()
-            process.executableURL = directory.appendingPathComponent(executable)
-            process.arguments = arguments
-            let input = Pipe(), output = Pipe()
-            process.standardInput = input
+            process.executableURL = directory.appendingPathComponent("hm")
+            process.arguments = ["--json", "admin"] + arguments
+            let output = Pipe()
+            process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
-            process.standardError = output
-            guard data.count <= 4096 else { throw ClientError.rejected }
-            try input.fileHandleForWriting.write(contentsOf: data)
-            try input.fileHandleForWriting.close()
+            process.standardError = FileHandle.nullDevice
             try process.run()
             let result = try output.fileHandleForReading.readToEnd() ?? Data()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
-                switch String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
-                case "HiveMind: io": throw ClientError.offline
-                case "HiveMind: denied": throw ClientError.denied
-                default: throw ClientError.rejected
-                }
+                throw failure(status: process.terminationStatus, result: result)
             }
-            return result
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            guard let reply = try? decoder.decode(Envelope<T>.self, from: result), reply.v == 1 else {
+                throw ClientError.incompatible
+            }
+            return reply.data
         }.value
     }
 }
@@ -173,9 +207,11 @@ final class Cluster {
         busy = true
         defer { busy = false }
         do {
-            if let change { _ = try await Client.run("hivemind-db", change.arguments) }
-            let data = try await Client.run("hivemind-db", ["list"])
-            allocations = try JSONDecoder().decode([Allocation].self, from: data)
+            if let change {
+                struct Receipt: Decodable {}
+                let _: Receipt = try await Client.run(["db"] + change.arguments)
+            }
+            allocations = try await Client.run(["db", "list"])
             failed = false
         } catch {
             allocations = []

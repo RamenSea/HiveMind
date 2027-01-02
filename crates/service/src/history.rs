@@ -60,15 +60,7 @@ pub fn call(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<V
             Ok(json!({"id":id}))
         }
         "get_project_history" => page(tx, a, args, false),
-        "get_project_context" => {
-            let mut opts = json!({"limit":2});
-            if let Some(q) = args.get("query") {
-                opts["query"] = q.clone();
-            }
-            let memories = memory::call(tx, a, "search_project_memory", &opts)?;
-            let history = page(tx, a, &json!({"limit":5}), true)?;
-            Ok(json!({"memories":memories["items"],"events":history["events"]}))
-        }
+        "get_project_context" => brief::get(tx, a, args),
         _ => Err("unknown_operation".into()),
     }
 }
