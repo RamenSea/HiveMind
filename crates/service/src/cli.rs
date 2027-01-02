@@ -233,6 +233,15 @@ returned by the first command in place of ID.
                 if !owner {
                     action = action.arg(token_file())
                 }
+                if tool.name == "update_memory" {
+                    action = action.arg(
+                        Arg::new("clear-review-at")
+                            .long("clear-review-at")
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with("review_at")
+                            .help("Remove the scheduled review date"),
+                    )
+                }
                 if tool.name == "grant" {
                     action = action.arg(
                         path("out")
@@ -334,6 +343,9 @@ fn parameters(tool: &Tool, opts: &ArgMatches) -> Result<Value> {
                 }
             }
         };
+    }
+    if tool.name == "update_memory" && opts.get_flag("clear-review-at") {
+        args["review_at"] = Value::Null;
     }
     Ok(args)
 }

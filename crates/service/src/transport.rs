@@ -232,6 +232,7 @@ pub fn owner_token() -> Result<String> {
 }
 
 pub fn agent_token(file: Option<&PathBuf>) -> Result<String> {
+    private(&home()?, true)?;
     let path = file
         .cloned()
         .or_else(|| env::var_os("HIVEMIND_TOKEN_FILE").map(PathBuf::from))

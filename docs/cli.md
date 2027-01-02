@@ -45,6 +45,8 @@ hivemind message inbox --limit 5
 hivemind message ack --id "$message_id"
 ```
 
+Use `--body -` with input from a private file for sensitive text. Shell history and process listings may expose command arguments.
+
 Send as Alice. Poll and acknowledge as Bob using Bob's own session file. Set `message_id` to the received ID. Use `--after` with the previous page's `next`. Omit it on the next polling cycle. Keep a retry key stable for identical submissions. The recipient must poll the inbox. This command does not start an external agent or inject input into its terminal.
 
 ## Shared memory, activity and handoffs
@@ -61,6 +63,8 @@ hivemind memory archive --id "$memory_id" --expected-revision 2
 ```
 
 Set `event_id` and `memory_id` from the creation results. Use `--summary -` or `--body -` for UTF-8 input from stdin, including trailing newlines. Repeat `--tag`, `--event-id`, `--source` or `--capability` for lists. A single empty string clears that list. An outdated revision fails with `conflict`. Retrieve the current record before retrying.
+
+On `memory update`, use `--review-at` to set a review date in Unix milliseconds or `--clear-review-at` to remove it. Omit both to keep the stored review date.
 
 ## Advisory resource leases
 

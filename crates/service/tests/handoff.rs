@@ -380,6 +380,35 @@ fn named_commands_deliver_stdin_without_leaking_credentials_or_interpreting_cont
 }
 
 #[test]
+fn mcp_rejects_invalid_home_before_serving_with_an_external_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("state");
+    let _daemon = serve(&home);
+    let project = run(&home, "owner", "create_project", json!({"name":"Demo"})).unwrap();
+    let member = json!({"project":project["id"],"agent":"ada","role":"member"});
+    run(&home, "owner", "enroll", member.clone()).unwrap();
+    run(&home, "grant", "ada", member).unwrap();
+    let insecure = tmp.path().join("shared");
+    std::fs::create_dir(&insecure).unwrap();
+    std::fs::set_permissions(&insecure, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let starts = |dir: &Path| {
+        command(dir)
+            .args(["mcp", "--token-file"])
+            .arg(home.join("ada"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(starts(&home));
+    assert!(!starts(&tmp.path().join("missing")));
+    assert!(!starts(Path::new(".")));
+    assert!(!starts(&insecure));
+}
+
+#[test]
 fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
     let tmp = tempfile::Builder::new()
         .prefix("hm")
@@ -434,6 +463,8 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
         "Database",
         "--body",
         "SQLite",
+        "--review-at",
+        "2000000000000",
         "--event-id",
         event["id"].as_str().unwrap(),
         "--tag",
@@ -467,7 +498,28 @@ fn typed_flags_preserve_lists_revisions_history_links_and_lease_ownership() {
         agent(&["memory", "get", "--id", id, "--revision", "1"])["event_ids"][0],
         event["id"]
     );
-    agent(&["memory", "archive", "--id", id, "--expected-revision", "2"]);
+    assert_eq!(
+        agent(&["memory", "get", "--id", id])["review_at"],
+        2000000000000_i64
+    );
+    let update = [
+        "memory",
+        "update",
+        "--id",
+        id,
+        "--expected-revision",
+        "2",
+        "--clear-review-at",
+    ];
+    let conflict = command(d)
+        .env("HIVEMIND_TOKEN_FILE", &file)
+        .args(update)
+        .args(["--review-at", "2000000000000"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(agent(&update).get("review_at"), Some(&Value::Null));
+    agent(&["memory", "archive", "--id", id, "--expected-revision", "3"]);
     assert_eq!(agent(&["memory", "search"])["items"], json!([]));
     let lock = agent(&[
         "lease",
