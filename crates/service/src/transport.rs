@@ -10,10 +10,10 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-const REQUEST: usize = 65536;
+pub const REQUEST: usize = 65536;
 const RESPONSE: usize = 262144;
 const TIMEOUT: Duration = Duration::from_secs(3);
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
     let dir = if let Some(d) = env::var_os("HIVEMIND_HOME") {
         PathBuf::from(d)
     } else {
@@ -161,7 +161,7 @@ pub(crate) fn lock_directory(dir: &Path) -> Result<File> {
     lock.try_lock().map_err(|_| "already_running")?;
     Ok(lock)
 }
-fn serve(dir: &Path) -> Result<()> {
+pub fn serve(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
@@ -194,7 +194,7 @@ fn serve(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn grant(owner: &str, args: Value, destination: &Path) -> Result<Value> {
+pub fn grant(owner: &str, args: Value, destination: &Path) -> Result<Value> {
     match fs::symlink_metadata(destination) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         _ => return Err("io".into()),
@@ -225,54 +225,17 @@ fn grant(owner: &str, args: Value, destination: &Path) -> Result<Value> {
     result
 }
 
-pub fn run() -> Result<()> {
-    let mut argv = env::args_os().skip(1);
-    let cmd = argv.next().ok_or("usage")?;
+pub fn owner_token() -> Result<String> {
     let dir = home()?;
-    if cmd == "restore" || cmd == "backup" {
-        let backup = PathBuf::from(argv.next().ok_or("usage")?);
-        if cmd == "restore" {
-            private(&backup, true)?;
-            return recovery::copy_store(&backup, &dir, true);
-        }
-        private(&dir, true)?;
-        return recovery::copy_store(&dir, &backup, false);
-    }
-    if cmd == "serve" {
-        return serve(&dir);
-    }
     private(&dir, true)?;
-    let token = if cmd == "owner" || cmd == "grant" {
-        read_key(&dir.join("owner"), "owner-")?
-    } else {
-        read_key(
-            Path::new(&env::var_os("HIVEMIND_TOKEN_FILE").ok_or("denied")?),
-            "session-",
-        )?
-    };
-    if cmd == "https" {
-        return https::run(token, argv.collect());
-    }
-    if cmd == "mcp" {
-        return mcp::run(&token);
-    }
-    let target = argv.next().ok_or("usage")?;
-    if cmd != "grant" && ((cmd != "owner" && cmd != "call") || target == "grant") {
-        return Err("usage".into());
-    }
-    let mut buf = vec![];
-    std::io::stdin()
-        .take(REQUEST as u64 + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > REQUEST {
-        return Err("too_large".into());
-    }
-    let args = parse(&buf)?;
-    let result = if cmd == "grant" {
-        grant(&token, args, Path::new(&target))?
-    } else {
-        request(&token, target.to_str().ok_or("usage")?, args)?
-    };
-    println!("{result}");
-    Ok(())
+    read_key(&dir.join("owner"), "owner-")
+}
+
+pub fn agent_token(file: Option<&PathBuf>) -> Result<String> {
+    private(&home()?, true)?;
+    let path = file
+        .cloned()
+        .or_else(|| env::var_os("HIVEMIND_TOKEN_FILE").map(PathBuf::from))
+        .ok_or("denied")?;
+    read_key(&path, "session-")
 }
