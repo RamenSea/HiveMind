@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod cli;
 mod directory;
 mod history;
 mod https;
@@ -11,6 +12,7 @@ mod mcp;
 mod memory;
 mod messages;
 mod oauth;
+mod operations;
 mod recovery;
 mod registry;
 #[cfg(test)]
@@ -100,7 +102,7 @@ fn init(db: &mut Connection) -> Result<()> {
 }
 fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Value> {
     if op == "session_status" {
-        Ok(json!({"session":a.session}))
+        Ok(json!({"session":a.session,"project":a.project,"agent":a.agent,"role":a.role}))
     } else if messages::OPS.contains(&op) {
         messages::call(tx, a, op, args)
     } else if directory::OPS.contains(&op) {
@@ -114,7 +116,7 @@ fn domain(tx: &Transaction<'_>, a: &Actor, op: &str, args: &Value) -> Result<Val
     }
 }
 fn main() {
-    if let Err(e) = transport::run() {
+    if let Err(e) = cli::run() {
         eprintln!("HiveMind: {}", e.0);
         std::process::exit(1)
     }

@@ -8,6 +8,7 @@ import tempfile
 
 
 def proof(binary, directory):
+    cli = binary.with_name("hivemind")
     home = directory / "cluster"
     env = {"HIVEMIND_DB_HOME": str(home)}
     psql = next(path for path in (
@@ -85,6 +86,12 @@ def proof(binary, directory):
         assert len(rows) == 1 and rows[0]["id"] == first and rows[0]["bytes"] > 0
         run(binary, "delete", first, "--confirm", first)
         assert json.loads(run(binary, "list")) == []
+        created = json.loads(run(cli, "db", "create", "--json"))["id"]
+        run(cli, "db", "delete", created, denied=True)
+        run(cli, "db", "delete", created, "--confirm", first, denied=True)
+        assert json.loads(run(cli, "--json", "db", "list"))[0]["id"] == created
+        run(cli, "db", "delete", created, "--confirm", created)
+        assert json.loads(run(binary, "list")) == []
     finally:
         run(binary, "stop")
 
@@ -92,7 +99,7 @@ def proof(binary, directory):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run without Python optimization to enable assertions")
-    subprocess.run(["cargo", "build", "-p", "hivemind-db"], check=True)
+    subprocess.run(["cargo", "build", "-p", "hivemind-db", "-p", "hivemind"], check=True)
     meta = subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"])
     target = Path(json.loads(meta)["target_directory"])
     with tempfile.TemporaryDirectory(prefix="hm-db-", dir="/tmp") as tmp:

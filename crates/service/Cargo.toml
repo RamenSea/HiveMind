@@ -18,6 +18,9 @@ serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 subtle = "2"
 url = "2"
+clap = { version = "4", features = ["string"] }
+hivemind-db = { version = "0.1.0", path = "../database" }
+clap_complete = "4"
 
 [dev-dependencies]
 tempfile = "3"
